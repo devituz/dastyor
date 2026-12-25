@@ -1,0 +1,27 @@
+pub mod agent;
+mod app;
+pub mod backend;
+pub mod bar_spot;
+pub mod callers;
+pub mod dev_home;
+pub mod doctor;
+pub mod esc_esc;
+pub mod focus;
+pub mod hands;
+pub mod history;
+pub mod key_hold;
+pub mod layout;
+pub mod live_task;
+mod login_item;
+pub mod mcp_mode;
+pub mod one_copy;
+pub mod output;
+pub mod permissions;
+pub mod remote;
+pub mod ring;
+pub mod running_apps;
+pub mod settings;
+pub mod shortcuts;
+pub mod tracker;
+
+pub use app::run;

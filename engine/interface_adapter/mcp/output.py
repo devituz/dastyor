@@ -1,0 +1,602 @@
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Model-facing content: block limits, observation buffering, and delivery baselines.
+
+The server and worker each own their OutputBuffer. Only the worker owns an
+ObservationPresenter and per-execution ObservationOutput; co-location does not
+share their state across processes. Delivered baselines persist for this session.
+"""
+
+from dataclasses import dataclass
+
+from computer_use.client.images import image_output_scope
+from computer_use.identity import WeakIdentityMap
+from computer_use.interaction.read.delivery.baseline.model import BaselineInput
+from computer_use.interaction.read.delivery.baseline.passes.assemble_baseline import stage as assemble_baseline
+from computer_use.interaction.read.delivery.baseline.passes.publish_observation import stage as publish_observation
+from computer_use.interaction.read.delivery.baseline.pipeline import BaselinePublicationPipeline
+from computer_use.interaction.read.delivery.coverage import has_unconfirmed_missing
+from computer_use.interaction.read.delivery.diff.baseline import ComparisonDocument, scoped_note_offsets
+from computer_use.interaction.read.delivery.diff.model import DeliverySelection
+from computer_use.interaction.read.delivery.diff.pipeline import DeliverySelectionPipeline
+from computer_use.interaction.read.presentation.document import DisplayDocument, DisplayTree
+from computer_use.interaction.read.presentation.rendering.document import prepare_document
+from computer_use.interaction.read.presentation.rendering.document.formatting import format_document
+from computer_use.json import dumps, utf8
+from computer_use.pipeline.core import Control
+from computer_use.session.interfaces import WindowIdentity
+from computer_use.session.observation_data import observation_data
+
+from .baseline_store import DeliveredBaselineStore
+
+
+@dataclass
+class OutputReservation:
+    bytes: int = 0
+    text: int = 0
+    blocks: int = 0
+
+
+class OutputBuffer:
+    BYTE_LIMIT = 8 * 1024 * 1024
+    BLOCK_LIMIT = 128
+    TEXT_LIMIT = 256 * 1024
+    LIMIT_ERROR = "Output limit reached (8 MiB / 128 blocks); this block was omitted."
+    READ_OMITTED = "Further read results omitted (MCP output limit)."
+
+    def __init__(self):
+        self.content = []
+        self._bytes = self._text_bytes = 0
+        self._merge_text = False
+        self._stdout = []
+        self._slots = None
+        self._read_positions = []
+        self._read_bytes = self._read_count = 0
+        self._read_omitted = False
+
+    @property
+    def remaining_bytes(self):
+        return self.BYTE_LIMIT - self._bytes
+
+    @property
+    def remaining_text_bytes(self):
+        return self.TEXT_LIMIT - self._text_bytes
+
+    @staticmethod
+    def encoded_size(block):
+        # PNG payloads are base64. For unescaped ASCII the JSON string grows
+        # by exactly its length, without serializing megabytes for each budget.
+        data = block.get("data") if isinstance(block, dict) and block.get("type") == "image" else None
+        plain_ascii = isinstance(data, str) and data.isascii() and data.isprintable()
+        if plain_ascii and '"' not in data and "\\" not in data:
+            return len(data) + len(utf8(dumps(dict(block, data=""))))
+        return len(utf8(dumps(block)))
+
+    @classmethod
+    def cost(cls, block, *, merged=False):
+        return OutputReservation(
+            bytes=cls.encoded_size(block["text"] if merged else block),
+            text=len(utf8(block["text"])) + int(merged) if block["type"] == "text" else 0,
+            blocks=int(not merged),
+        )
+
+    @staticmethod
+    def merges(previous, block, *, previous_merge, merge):
+        return previous is not None and previous_merge and merge and previous["type"] == block["type"] == "text"
+
+    def admits(self, *blocks, reserved=None):
+        """Check consecutive unmerged blocks without depositing partial output."""
+        if reserved is None:
+            reserved = OutputReservation()
+        return (
+            len(self.content) + len(blocks) + reserved.blocks <= self.BLOCK_LIMIT
+            and sum(len(utf8(block["text"])) for block in blocks if block["type"] == "text") + reserved.text
+            <= self.remaining_text_bytes
+            and sum(map(self.encoded_size, blocks)) + self._bytes + reserved.bytes <= self.BYTE_LIMIT
+        )
+
+    def replace(self, *pairs, reserved=None):
+        """Replace already admitted blocks only if their combined size still fits."""
+        if reserved is None:
+            reserved = OutputReservation()
+        byte_delta = sum(self.encoded_size(new) - self.encoded_size(old) for old, new in pairs)
+        text_delta = sum(
+            len(utf8(new.get("text", ""))) - len(utf8(old.get("text", ""))) for old, new in pairs
+        )
+        if (
+            self._bytes + byte_delta + reserved.bytes > self.BYTE_LIMIT
+            or text_delta + reserved.text > self.remaining_text_bytes
+        ):
+            return False
+        for old, new in pairs:
+            old.clear()
+            old.update(new)
+        self._bytes += byte_delta
+        self._text_bytes += text_delta
+        return True
+
+    def append_terminal_diagnostic(self, message, *, reserved=None):
+        if message is None:
+            return self.admits(reserved=reserved)
+        block = {"type": "text", "text": message}
+        if self.admits(block, reserved=reserved):
+            self.append(block)
+            return True
+        if not self.content or self.content[-1]["type"] != "text":
+            return False
+        # A full block list can still have space in its trailing text.
+        tail = self.content[-1]
+        return self.replace((tail, {"type": "text", "text": f"{tail['text']}\n\n{message}"}), reserved=reserved)
+
+    def reclaim_stdout_for_diagnostic(self, message, reserved):
+        """Make room on failure by shortening printed text, without changing receipts or images."""
+        tail = next((block for block in reversed(self.content) if block["type"] == "text"), None)
+        if not self._stdout or tail is None or message is None:
+            return
+        suffix = f"\n\n[Printed text shortened to show the error.]\n{message}"
+        text_short = len(utf8(suffix)) + reserved.text - self.remaining_text_bytes
+        bytes_short = self._bytes + self.encoded_size(suffix) - 2 + reserved.bytes - self.BYTE_LIMIT
+        cuts = {}
+        for block, start, end in reversed(self._stdout):
+            needed = max(text_short, bytes_short)
+            if needed <= 0:
+                break
+            first = max(start, end - needed)
+            removed = block["text"][first:end]
+            cuts.setdefault(id(block), (block, []))[1].append((first, end))
+            text_short -= len(utf8(removed))
+            bytes_short -= self.encoded_size(removed) - 2
+        if text_short > 0 or bytes_short > 0:
+            return
+        cuts.setdefault(id(tail), (tail, []))
+        pairs = []
+        for block, spans in cuts.values():
+            text = block["text"]
+            portions, end = [], len(text)
+            for left, right in spans:
+                portions.append(text[right:end])
+                end = left
+            shortened = text[:end] + "".join(reversed(portions))
+            pairs.append((block, dict(block, text=shortened + (suffix if block is tail else ""))))
+        self.replace(*pairs, reserved=reserved)
+
+    def append(self, block, merge_text=False, *, stdout=False):
+        last = self.content[-1] if self.content else None
+        merged = self.merges(last, block, previous_merge=self._merge_text, merge=merge_text)
+        cost = self.cost(block, merged=merged)
+        if self._bytes + cost.bytes > self.BYTE_LIMIT or len(self.content) + cost.blocks > self.BLOCK_LIMIT:
+            raise RuntimeError(self.LIMIT_ERROR)
+        if cost.text > self.remaining_text_bytes:
+            raise RuntimeError("Output limit reached (256 KiB UTF-8 text per call); this text block was omitted.")
+        self._bytes += cost.bytes
+        self._text_bytes += cost.text
+        start = 0
+        if merged:
+            start = len(last["text"]) + 1
+            last["text"] += "\n" + block["text"]
+        else:
+            self.content.append(block)
+        if stdout and block["text"]:
+            destination = last if merged else block
+            end = len(destination["text"])
+            if self._stdout and self._stdout[-1][0] is destination and self._stdout[-1][2] + 1 == start:
+                start = self._stdout.pop()[1]
+            self._stdout.append((destination, start, end))
+        self._merge_text = merge_text
+        if self._slots is not None:
+            self._slots.append((dict(block) if merge_text else block, merge_text))
+
+    def append_read(self, text):
+        """Retain a bounded prefix of automatic reads separately from required output."""
+        if self._read_omitted:
+            return None
+        if self._slots is None:
+            self._slots = [(block, False) for block in self.content]
+            if self._merge_text:
+                self._slots[-1] = (dict(self.content[-1]), True)
+        size = len(utf8(text)) + int(bool(self._read_positions))
+        if self._read_bytes + size > self.TEXT_LIMIT:
+            self._read_omitted = True
+            text = self.READ_OMITTED
+        self._read_positions.append(len(self._slots))
+        self._slots.append(text)
+        self._read_count += 1
+        self._read_bytes += size
+        return len(self._read_positions) - 1, text
+
+    def pin_read(self, index):
+        """Charge an explicitly printed read as stdout, keeping its original position."""
+        position = self._read_positions[index]
+        block = {"type": "text", "text": self._slots[position]}
+        self.append(block, True, stdout=True)
+        self._slots[position] = self._slots.pop()
+        self._read_count -= 1
+
+    def _render_reads(self, count, diagnostic, reserved):
+        output = OutputBuffer()
+        reads = 0
+        for slot in self._slots:
+            if isinstance(slot, tuple):
+                # Merging text and fitting the final error can both edit the last block.
+                # Each trial must leave the original receipts and image captions intact.
+                block, merge_text = slot
+                output.append(dict(block), merge_text)
+                continue
+            if reads < count:
+                text = slot
+                if reads + 1 == count < self._read_count:
+                    text += "\n" + self.READ_OMITTED
+                output.append({"type": "text", "text": text}, True)
+            elif reads == 0:
+                output.append({"type": "text", "text": self.READ_OMITTED}, True)
+            reads += 1
+        if not output.append_terminal_diagnostic(diagnostic, reserved=reserved):
+            raise RuntimeError(self.LIMIT_ERROR)
+        return output.content
+
+    def final_content(self, diagnostic=None, *, metadata=None):
+        """Fit automatic reads after reserving receipts, images, stdout and the final diagnostic."""
+        reserved = OutputReservation()
+        if self._slots is not None:
+            content = self._fit_reads(diagnostic, reserved)
+            if content is not None:
+                return content
+        if not self.append_terminal_diagnostic(diagnostic, reserved=reserved):
+            self.reclaim_stdout_for_diagnostic(diagnostic, reserved)
+            if metadata is not None and diagnostic is not None:
+                metadata["terminalDiagnostic"] = diagnostic
+        return self.content.copy()
+
+    def _fit_reads(self, diagnostic, reserved):
+        # Try all reads first. On overflow find a prefix that also fits the
+        # omission notice using the same byte, separator and block accounting.
+        best = None
+        low, high = 0, self._read_count
+        count = high
+        while low <= high:
+            try:
+                best = self._render_reads(count, diagnostic, reserved)
+            except RuntimeError:
+                high = count - 1
+            else:
+                low = count + 1
+            count = (low + high) // 2
+        return best
+
+
+def is_output(value):
+    return isinstance(value, dict) and (
+        value.get("type") == "text"
+        and isinstance(value.get("text"), str)
+        or value.get("type") == "image"
+        and value.get("mimeType") == "image/png"
+        and isinstance(value.get("data"), str)
+    )
+
+
+class ObservationPresenter:
+    def __init__(self, max_bytes=4 * 1024 * 1024, max_scopes=32):
+        self._baselines, self._sources = DeliveredBaselineStore(max_bytes, max_scopes), WeakIdentityMap()
+        self._next_source = 0
+
+    def source_id(self, observation):
+        id_ = self._sources.get(observation["source"])
+        if id_ is None:
+            self._next_source += 1
+            id_ = self._next_source
+            self._sources.set(observation["source"], id_)
+        return id_
+
+    def key(self, observation):
+        """Keep distinct requested views pending, including explicit image output."""
+        return dumps([self.source_id(observation), observation["scope"]])
+
+    @staticmethod
+    def trees(observation):
+        document = observation.get("document")
+        if isinstance(document, DisplayDocument):
+            trees = [part for part in document.parts if isinstance(part, DisplayTree)]
+            if trees and all(part.scope for part in trees):
+                return trees
+        return ()
+
+    def tree_key(self, observation, tree):
+        """Native session/instance/window/surface/subtree identity, never display text."""
+        return dumps([self.source_id(observation), "native-tree", tree.scope])
+
+    def invalidate(self, source=None):
+        if source is None:
+            self._baselines.invalidate()
+            return
+        source_id = self._sources.get(source)
+        if source_id is not None:
+            self._baselines.invalidate(source_id)
+
+    def close(self):
+        self._baselines.close()
+
+    def prepare(self, observation, budget=None):
+        """Prepare source chunks and small baseline drafts, without delivery authority.
+
+        The actual diff is deliberately not retained here: pending captures may
+        later be superseded or flushed in another valid combination. Complete
+        compact nodes allow that decision without another full renderer after
+        the originating SDK operation has ended.
+        """
+        control = Control(
+            remaining=budget.remaining if budget is not None else None,
+            cancelled=budget.cancelled if budget is not None else None,
+            call_id=budget.operation_id if budget is not None else None,
+        )
+
+        def checkpoint():
+            if budget is not None:
+                budget.checkpoint()
+
+        checkpoint()
+        document = observation.get("document")
+        prepared = (
+            prepare_document(document, public_api=observation.get("publicApi", False), control=control)
+            if isinstance(document, DisplayDocument)
+            else None
+        )
+        if prepared is not None and any(
+            isinstance(part, DisplayTree) and part.details for part in prepared.request.document.parts
+        ):
+            # Explicit diagnostics must also be complete before delivery. Normal
+            # full reads request the compact tree and keep raw details deferred.
+            format_document(
+                prepared.request.document, prepared.snapshots, public_api=observation.get("publicApi", False)
+            )
+        checkpoint()
+        baselines = []
+        for value in self.baseline_inputs(observation, checkpoint=checkpoint):
+            checkpoint()
+            baselines.append(assemble_baseline().run(value, control))
+        checkpoint()
+        return dict(
+            observation,
+            presentationDraft=prepared,
+            baselineDrafts=tuple(baselines),
+            draftState=observation["state"],
+            operationBudget=budget,
+        )
+
+    def text(self, observation):
+        if "draftState" in observation and observation["draftState"] is not observation["state"]:
+            raise ValueError("Prepared delivery belongs to another captured observation")
+        trees = self.trees(observation)
+        previous = self._baselines.get(self.key(observation)) if not trees else None
+        if trees:
+            baselines = [self._baselines.get(self.tree_key(observation, tree)) for tree in trees]
+            retained = [baseline for baseline in baselines if baseline is not None]
+            if retained:
+                previous = {
+                    "view": "window",
+                    "document": ComparisonDocument(tuple(tree for b in retained for tree in b["document"].trees)),
+                    "refs": {ref: target for b in retained for ref, target in b["refs"].items()},
+                    "coverage": {
+                        "parents": {
+                            ref: parent
+                            for b in retained
+                            for ref, parent in (b.get("coverage") or {}).get("parents", {}).items()
+                        },
+                        "complete": tuple(
+                            ref for b in retained for ref in (b.get("coverage") or {}).get("complete", ())
+                        ),
+                    },
+                }
+        return DeliverySelectionPipeline().run(DeliverySelection(observation, previous))
+
+    def delivered(self, observation):
+        if "baselineDrafts" in observation:
+            if observation["draftState"] is not observation["state"]:
+                raise ValueError("Prepared baseline belongs to another captured observation")
+            for draft in observation["baselineDrafts"]:
+                publish_observation(store=self).run(draft)
+            return
+        for value in self.baseline_inputs(observation):
+            BaselinePublicationPipeline(self).run(value)
+
+    def baseline_inputs(self, observation, *, checkpoint=None):
+        """Describe exact comparison scopes without committing any of them."""
+        trees = self.trees(observation)
+        if not trees:
+            yield BaselineInput(self.key(observation), observation)
+            return
+        for tree, offset in scoped_note_offsets(trees, checkpoint=checkpoint):
+            refs = {ref: observation["refs"][ref] for ref in tree.prepared.snapshot.refs if ref in observation["refs"]}
+            coverage = observation.get("coverage")
+            component = dict(
+                observation,
+                document=DisplayDocument((tree,)),
+                usedNoteLines=offset,
+                refs=refs,
+                coverage={
+                    "parents": {ref: parent for ref, parent in coverage["parents"].items() if ref in refs},
+                    "complete": tuple(ref for ref in coverage["complete"] if ref in refs),
+                }
+                if coverage is not None
+                else None,
+            )
+            yield BaselineInput(self.tree_key(observation, tree), component)
+
+    def publish_baseline(self, draft):
+        baseline = {key: value for key, value in draft.baseline.items() if key != "source"}
+        self._baselines.publish(draft.key, baseline)
+
+
+class ObservationOutput:
+    def __init__(self, presenter):
+        self.presenter = presenter
+        self._pending = {}
+
+    def observe(self, observation):
+        # App/Window aliases and tree/both views can describe the exact same
+        # native components. Supersede only fully covered, unprinted captures;
+        # a narrower view cannot erase a popup, retained image, gap or explicit
+        # complete view. before-write/explicit-print boundaries still flush.
+        incoming = {self.presenter.tree_key(observation, tree) for tree in self.presenter.trees(observation)}
+        for previous_key, previous in tuple(self._pending.items()):
+            if self.superseded(previous, observation, incoming):
+                self._pending.pop(previous_key)
+        key = self.presenter.key(observation)
+        if observation.get("full"):
+            key = key, id(observation.get("sourceState", observation["state"]))
+        previous = self._pending.get(key)
+        if previous is not None:
+            # Same public scope is not proof that the new capture includes all
+            # of its former native components (for example, a transient popup).
+            old_key = key, id(previous.get("sourceState", previous["state"]))
+            self._pending[old_key] = self._pending.pop(key)
+        if key not in self._pending and len(self._pending) >= 32:
+            raise RuntimeError(
+                "Too many observation scopes in one call (limit: 32)."
+            )
+        # A replacement occupies its own acquisition position, after any
+        # independently retained popup or menu captured in between.
+        self._pending.pop(key, None)
+        self._pending[key] = observation
+
+    def superseded(self, previous, observation, incoming):
+        trees = self.presenter.trees(previous)
+        if previous.get("explicitRead") or previous.get("full") or previous["state"].get("preparation"):
+            return False
+        if previous.get("presentationGap") or observation.get("presentationGap"):
+            return False
+        data = observation_data(previous.get("sourceState", previous["state"]))
+        current = observation_data(observation.get("sourceState", observation["state"]))
+        ended = set()
+        for item in (current or {}).get("presentations", ()):
+            if item["state"] == "ended":
+                ended.update(
+                    (item["id"][0], source["instance"], source["window"], source["surface"])
+                    for source in item["sources"] if source["window"] != item["host"]
+                )
+        # A repeated auxiliary gap need not preserve every intermediate
+        # screenshot. Keep that exact gap in the replacement, and require
+        # all prior content to remain covered or positively removed.
+        if data is not None and (data["partial"] or data["gaps"]):
+            missing_gaps = current is None or any(gap not in current["gaps"] for gap in data["gaps"])
+            if missing_gaps:
+                return False
+        if any(item is not None and (item["partial"] or item["gaps"]) for item in (data, current)):
+            # A later partial capture can omit previously complete content too.
+            # Same tree identity is not proof that an unread child disappeared.
+            ended_refs = set()
+            for tree in trees:
+                if len(tree.scope) >= 4 and tuple(tree.scope[:4]) in ended:
+                    ended_refs.update(tree.prepared.snapshot.refs)
+            if has_unconfirmed_missing(previous, observation, ended_refs):
+                return False
+        if trees:
+            if not all(self.presenter.tree_key(previous, tree) in incoming
+                       or len(tree.scope) >= 4 and tuple(tree.scope[:4]) in ended for tree in trees):
+                return False
+        elif self.presenter.key(previous) != self.presenter.key(observation) or previous["view"] != observation["view"]:
+            return False
+        png = previous["state"].get("screenshot")
+        if png is None:
+            return True
+        replacement = observation["state"].get("screenshot")
+        if replacement is png:
+            return True
+        # These are the exact domains proved when each capture was prepared.
+        # Replacing a desktop sample may itself retire the preceding source;
+        # that must not prevent removing its unshown automatic output slot.
+        scope = previous["imageScope"] if "imageScope" in previous else image_output_scope(png)
+        replacement_scope = (
+            observation["imageScope"] if "imageScope" in observation
+            else image_output_scope(replacement) if replacement is not None else None
+        )
+        if replacement is not None and scope is not None and replacement_scope == scope:
+            return True
+        if not ended or replacement is None:
+            return False
+        if scope is None or replacement_scope is None:
+            return False
+        # An ended attached menu can disappear from the current canvas. Keep
+        # all still-relevant sources; a missing/unknown menu is never removal.
+        if scope[0] != "window" or replacement_scope[0] != "window" or scope[1] != replacement_scope[1]:
+            return False
+        covered = {(replacement_scope[1], item[1], item[0], item[2]) for item in replacement_scope[2]}
+        return all((scope[1], item[1], item[0], item[2]) in covered | ended for item in scope[2])
+
+    @staticmethod
+    def absent_transients(entries, last_write):
+        """Reduce earlier automatic transient bodies only with a complete later app sample."""
+        if len(entries) < 2 or last_write is None or not last_write["dispatched"]:
+            return {}
+        last = entries[-1]
+        latest = last["observation"]
+        if last["superseded"] or latest["write"] is not last_write or latest["source"] is not last_write["source"]:
+            return {}
+        if latest.get("presentationGap") or not any(
+            entry["observation"].get("transientWindow") for entry in entries[:-1]
+        ):
+            return {}
+
+        def complete(observation):
+            data = observation_data(observation.get("sourceState", observation["state"]))
+            directory = data["directory"] if data and data["content_available"] and not data["partial"] else None
+            if (
+                directory is None or directory.get("kind") != "surfaces"
+                or directory.get("rootDiscoveryComplete") is not True
+            ):
+                return None
+            if directory["stopReasons"] or data["gaps"]:
+                return None
+            if any(record["included"] and record["lifecycle"] == "observed" for record in data["window_coverage"]):
+                return directory
+            return None
+
+        current = complete(latest)
+        if current is None:
+            return {}
+        present = {item["window"] for item in current["surfaces"]}
+        absent = {}
+        for entry in entries[:-1]:
+            observation = entry["observation"]
+            transient = observation.get("transientWindow")
+            write = observation["write"]
+            if transient is None or entry["pinned"] or entry["superseded"]:
+                continue
+            if observation.get("presentationGap") or observation["state"].get("preparation"):
+                continue
+            if observation["source"] is not latest["source"] or write is last_write or write is None:
+                continue
+            if not write["dispatched"] or write["source"] is not observation["source"]:
+                continue
+            directory = complete(observation)
+            identity, ref = transient
+            if directory is None or identity.window in present:
+                continue
+            if (directory["session"], directory["application"]) != (current["session"], current["application"]):
+                continue
+            if directory["observed"]["completedAt"] < current["observed"]["startedAt"] and any(
+                WindowIdentity.of(item) == identity for item in directory["surfaces"]
+            ):
+                absent[id(entry)] = ref
+        return absent
+
+    def invalidate(self, source):
+        self.presenter.invalidate(source)
+        self.discard_pending(source)
+
+    def discard_pending(self, source):
+        for key, observation in list(self._pending.items()):
+            if observation["source"] is source:
+                self._pending.pop(key)
+
+    def contains(self, state):
+        """Match the captured object, never a rendered string or its contents."""
+        return any(
+            value.get("sourceState", value["state"]) is state or value["state"] is state
+            for value in self._pending.values()
+        )
+
+    def take(self):
+        observations = tuple(self._pending.values())
+        self._pending.clear()
+        return observations

@@ -1,0 +1,1415 @@
+//! Lets other agents (through the MCP server) start and watch tasks in the running app.
+//! Listens on 127.0.0.1 only, and only clients that know the token written to a private file may talk.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::callers::Caller;
+use crate::tracker::started_by;
+
+/// What a client asked for, after checking it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteAction {
+    /// The calling agent will drive the task itself, one step at a time.
+    Begin {
+        text: String,
+        mode: String,
+    },
+    Step {
+        task: String,
+        id: String,
+        title: String,
+        code: String,
+    },
+    Finish {
+        task: String,
+        summary: String,
+    },
+    Stop,
+    SetMode(String),
+    /// The calling agent gave its task up, or its connection closed.
+    Leave,
+}
+
+impl RemoteAction {
+    /// Whether this asks the overlay to start a task; its sender waits to hear the task's id.
+    pub fn starts_task(&self) -> bool {
+        matches!(self, RemoteAction::Begin { .. })
+    }
+
+    /// The request for the overlay, for the actions that go through it.
+    pub fn overlay_request(&self) -> Option<Value> {
+        let request = match self {
+            RemoteAction::Begin { text, mode } => serde_json::json!({ "type": "drive", "text": text, "mode": mode }),
+            RemoteAction::Stop => serde_json::json!({ "type": "stop" }),
+            RemoteAction::SetMode(mode) => serde_json::json!({ "type": "set_mode", "mode": mode }),
+            RemoteAction::Step { .. } | RemoteAction::Finish { .. } | RemoteAction::Leave => return None,
+        };
+        Some(request)
+    }
+
+    /// The command line for the bridge, for the actions that go to it without the overlay.
+    pub fn bridge_line(&self) -> Option<String> {
+        let command = match self {
+            RemoteAction::Step { task, id, title, code } => serde_json::json!({
+                "dir": "command", "type": "step", "task": task, "id": id, "title": title, "code": code,
+            }),
+            RemoteAction::Finish { task, summary } => serde_json::json!({
+                "dir": "command", "type": "finish", "task": task, "summary": summary,
+            }),
+            _ => return None,
+        };
+        Some(command.to_string())
+    }
+}
+
+/// Requests for the bar's page, held until the page says it listens for them. The page of a bar that has never been
+/// shown may not have run yet (on Linux, WebKitGTK runs it only once the window is first shown): an event sent then
+/// is lost, and the client that began a task would wait for an answer that never comes.
+///
+/// A request is held for `ACCEPT_WITHIN` at most, as long as its client waits: an older one is dropped, never sent,
+/// so a task nobody waits for any more does not start when the page comes up later. A start keeps the id its reply
+/// waits under (`Waiting`), so the core can turn it down when it is dropped, or when the app became busy meanwhile.
+#[derive(Debug, Default)]
+pub struct BarInbox {
+    listening: bool,
+    /// The person started the app again before the page listened: the bar opens once it does, however late.
+    open_asked: bool,
+    held: VecDeque<Held>,
+}
+
+/// A request held for the bar's page: when it came, and for a start the id its reply waits under.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Held {
+    pub request: Value,
+    pub start: Option<String>,
+    since: Instant,
+}
+
+/// At most this many requests wait for the page; an older one goes first.
+pub const HELD_MAX: usize = 16;
+
+impl BarInbox {
+    /// The request to send the page now, or none while it is held for the page; and the ids of starts dropped to
+    /// make room, to be turned down.
+    pub fn take(&mut self, request: Value, start: Option<String>, now: Instant) -> (Option<Value>, Vec<String>) {
+        if self.listening {
+            return (Some(request), Vec::new());
+        }
+        let mut dropped = Vec::new();
+        while self.held.len() >= HELD_MAX {
+            dropped.extend(self.held.pop_front().and_then(|held| held.start));
+        }
+        self.held.push_back(Held { request, start, since: now });
+        (None, dropped)
+    }
+
+    /// The person asks for the bar: whether the page can be told now. If not, `open_was_asked` says it later.
+    pub fn open(&mut self) -> bool {
+        self.open_asked = !self.listening;
+        self.listening
+    }
+
+    /// Whether the person asked for the bar before the page listened; said once.
+    pub fn open_was_asked(&mut self) -> bool {
+        std::mem::take(&mut self.open_asked)
+    }
+
+    /// The page listens from now on: the requests held for it that are still waited for, in the order they came,
+    /// and the ids of the starts dropped for their age, to be turned down.
+    pub fn listening(&mut self, now: Instant) -> (Vec<Held>, Vec<String>) {
+        self.listening = true;
+        let (fresh, old): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|held| now.saturating_duration_since(held.since) < ACCEPT_WITHIN);
+        (fresh, old.into_iter().filter_map(|held| held.start).collect())
+    }
+
+    /// Forgets what is held, as when the door for other agents closes: nothing from before is sent later.
+    pub fn clear(&mut self) {
+        self.held.clear();
+    }
+}
+
+/// The id of a step's answer from the bridge, which goes to the one client that sent the step.
+pub fn reply_id(line: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    if value.get("dir")?.as_str()? != "reply" {
+        return None;
+    }
+    value.get("id")?.as_str().map(str::to_string)
+}
+
+/// Every task event carries these.
+const LIFECYCLE: &[&str] = &["dir", "type", "task"];
+
+/// What a remote client may learn of an event, by its type and whether a remote client started the task. For
+/// its own task it gets what it needs to follow that task: step titles, the question it waits on, the result.
+/// Of a task no remote client is known to have started it gets only where that task stands. Coordinates on the
+/// screen, the picture and text of the person's window, keys and area agreements reach no remote client. `None`: the
+/// event is not sent at all.
+fn remote_fields(kind: &str, own: bool) -> Option<&'static [&'static str]> {
+    Some(match (kind, own) {
+        ("thinking" | "resumed" | "stopped", _) | ("confirm" | "done" | "failed", false) => LIFECYCLE,
+        ("step", true) => &["dir", "type", "task", "n", "title", "dry"],
+        ("guide", true) => &["dir", "type", "task", "n", "total", "title"],
+        ("confirm", true) => &["dir", "type", "task", "id", "question"],
+        ("paused", true) => &["dir", "type", "task", "reason", "resumable"],
+        ("paused", false) => &["dir", "type", "task", "resumable"],
+        ("done", true) => &["dir", "type", "task", "summary", "steps"],
+        ("failed", true) => &["dir", "type", "task", "reason", "detail"],
+        _ => return None,
+    })
+}
+
+/// A bridge line as remote clients get it: a task event cut down to `remote_fields`, where `own` says whether a
+/// remote client started that task. Anything else (a line that is not a task event, or an event no remote
+/// client needs) is not sent (`None`).
+pub fn for_remote(line: &str, own: impl Fn(&str) -> bool) -> Option<String> {
+    let Ok(Value::Object(event)) = serde_json::from_str::<Value>(line) else {
+        return None;
+    };
+    if event.get("dir").and_then(Value::as_str) != Some("event") {
+        return None;
+    }
+    let kind = event.get("type").and_then(Value::as_str)?;
+    let task = event.get("task").and_then(Value::as_str)?;
+    let kept = remote_fields(kind, own(task))?;
+    let sent: serde_json::Map<String, Value> =
+        event.into_iter().filter(|(name, _)| kept.contains(&name.as_str())).collect();
+    Some(Value::Object(sent).to_string())
+}
+
+const MODES: [&str; 3] = ["act", "dry", "guide"];
+
+pub fn parse_action(line: &str) -> Option<RemoteAction> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    match value.get("type").and_then(Value::as_str)? {
+        "begin" => begin(&value),
+        "step" => step(&value),
+        "finish" => finish(&value),
+        "stop" => Some(RemoteAction::Stop),
+        "leave" => Some(RemoteAction::Leave),
+        "set_mode" => Some(RemoteAction::SetMode(mode_of(&value, None)?)),
+        _ => None,
+    }
+}
+
+/// A known mode under "mode", or the default when there is none.
+fn mode_of(value: &Value, default: Option<&str>) -> Option<String> {
+    let mode = value.get("mode").and_then(Value::as_str).or(default)?;
+    MODES.contains(&mode).then(|| mode.to_string())
+}
+
+/// A string under this key with something in it besides spaces.
+fn filled(value: &Value, key: &str) -> Option<String> {
+    let text = value.get(key)?.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// A task to start; the mode is act unless named.
+fn begin(value: &Value) -> Option<RemoteAction> {
+    Some(RemoteAction::Begin { text: filled(value, "text")?, mode: mode_of(value, Some("act"))? })
+}
+
+fn step(value: &Value) -> Option<RemoteAction> {
+    Some(RemoteAction::Step {
+        task: filled(value, "task")?,
+        id: filled(value, "id")?,
+        // The title may be blank: the overlay shows a plain word for it.
+        title: value.get("title")?.as_str()?.to_string(),
+        code: filled(value, "code")?,
+    })
+}
+
+fn finish(value: &Value) -> Option<RemoteAction> {
+    Some(RemoteAction::Finish {
+        task: filled(value, "task")?,
+        summary: value.get("summary")?.as_str()?.trim().to_string(),
+    })
+}
+
+const NO_SHARED_APP: &str = "Private mode is on and no app is picked. Pick one in Settings → Privacy and safety.";
+
+/// What a remote client hears when the overlay did not take its task up (it was still showing another one).
+pub const NOT_TAKEN: &str = "The overlay could not start it now. Check the app, then try again.";
+
+/// A reply that turns a task from another agent down for this reason.
+pub fn rejected(reason: &str) -> String {
+    serde_json::json!({ "type": "rejected", "reason": reason }).to_string()
+}
+
+/// What a client hears when the overlay has not yet answered another request to set the mode.
+pub const MODE_WAITS: &str = "another request to change the mode waits for the overlay. Try again.";
+
+/// The overlay's answer to a request to set the person's mode: it was taken, or why the mode stays.
+pub fn mode_answer(refusal: Option<&str>) -> String {
+    match refusal {
+        None => serde_json::json!({ "type": "mode_set" }),
+        Some(reason) => serde_json::json!({ "type": "mode_kept", "reason": reason }),
+    }
+    .to_string()
+}
+
+/// How long the overlay has to take up another agent's task; the MCP server waits as long for the answer.
+pub const ACCEPT_WITHIN: Duration = Duration::from_secs(5);
+
+/// The one request of another agent to start a task, while it waits for the overlay to take it up. It is held
+/// under a new one-time id that goes to the overlay with the request; only a `drive` that brings the same id back, in
+/// time, is that agent's task. No other `drive` is made.
+pub struct Waiting<R> {
+    held: Mutex<Option<(String, R, Instant)>>,
+}
+
+impl<R> Default for Waiting<R> {
+    fn default() -> Self {
+        Self { held: Mutex::new(None) }
+    }
+}
+
+impl<R> Waiting<R> {
+    /// Holds a request's reply and returns its id; `Err` gives the reply back while another request still waits.
+    pub fn hold(&self, reply: R, now: Instant) -> Result<String, R> {
+        let mut held = self.held.lock().unwrap();
+        if matches!(&*held, Some((_, _, since)) if now.saturating_duration_since(*since) < ACCEPT_WITHIN) {
+            return Err(reply);
+        }
+        let id = new_token();
+        *held = Some((id.clone(), reply, now));
+        Ok(id)
+    }
+
+    /// The reply of the request this id names, if it still waits: to say the task was taken up or turned down.
+    /// The id works once; a request older than `ACCEPT_WITHIN` is no longer waited for, and is dropped.
+    pub fn take(&self, id: &str, now: Instant) -> Option<R> {
+        let mut held = self.held.lock().unwrap();
+        let (held_id, _, since) = held.as_ref()?;
+        if now.saturating_duration_since(*since) >= ACCEPT_WITHIN {
+            *held = None;
+            return None;
+        }
+        if held_id != id {
+            return None;
+        }
+        held.take().map(|(_, reply, _)| reply)
+    }
+
+    /// Forgets whatever waits, as when the door for other agents closes or opens again.
+    pub fn clear(&self) {
+        *self.held.lock().unwrap() = None;
+    }
+}
+
+/// Whose task a command line from the overlay starts, by the request id it names.
+pub enum Asker<R> {
+    /// It starts none.
+    NoStart,
+    /// It names the waiting request, in time: the task of the agent whose reply this is.
+    Agent(R),
+    /// It names no request, or one no longer waited for (too late, a wrong id, or other agents turned off meanwhile).
+    /// It is not made. The overlay gets this line, `stopped`, which clears the task and its text there.
+    Lapsed(String),
+}
+
+/// Decides whose task `line` starts (`asked` is the request id taken off it), and takes the waiting request it names.
+/// Only a `drive` starts a task; an id on any other line is ignored.
+pub fn asker<R>(line: &str, asked: Option<&str>, waiting: &Waiting<R>, now: Instant) -> Asker<R> {
+    let Some(task) = started_by(line) else { return Asker::NoStart };
+    match asked.and_then(|id| waiting.take(id, now)) {
+        Some(reply) => Asker::Agent(reply),
+        None => Asker::Lapsed(serde_json::json!({ "dir": "event", "type": "stopped", "task": task }).to_string()),
+    }
+}
+
+/// A command line from the overlay without the id of the request it answers (`remote`), and that id. The id is the
+/// core's alone: it never reaches the bridge. One that is not text counts as empty, an id no request has.
+pub fn without_request(line: String) -> (String, Option<String>) {
+    let Ok(Value::Object(mut command)) = serde_json::from_str::<Value>(&line) else {
+        return (line, None);
+    };
+    match command.remove("remote") {
+        None => (line, None),
+        Some(id) => (Value::Object(command).to_string(), Some(id.as_str().unwrap_or_default().to_string())),
+    }
+}
+
+/// What the agent hears of a task that started: its id, and the mode in the overlay's start command.
+pub fn accepted(task: &str, start: &str) -> String {
+    let mode = serde_json::from_str::<Value>(start).ok().and_then(|start| mode_of(&start, None));
+    let mut reply = serde_json::json!({ "type": "accepted", "task": task });
+    if let Some(mode) = mode {
+        reply["mode"] = mode.into();
+    }
+    reply.to_string()
+}
+
+/// Judges a task another agent asks for. The settings are looked at first (`catch_up` gives the app shared by then), but
+/// not while a task runs: they could end it, for a request that is turned down anyway.
+pub fn judged(busy: bool, catch_up: impl FnOnce() -> Option<String>) -> Option<String> {
+    if busy {
+        return Some(rejected("busy"));
+    }
+    rejection(false, catch_up().as_deref())
+}
+
+/// The reply that turns a task from another agent down before the overlay sees it; none when it may start.
+pub fn rejection(busy: bool, shared_app: Option<&str>) -> Option<String> {
+    let reason = match (shared_app, busy) {
+        (Some(""), _) => NO_SHARED_APP,
+        (_, true) => "busy",
+        _ => return None,
+    };
+    Some(rejected(reason))
+}
+
+/// 32 random bytes as hex.
+pub fn new_token() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("the system has no source of randomness");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn authenticates(line: &str, token: &str) -> bool {
+    let given = serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_string));
+    given.is_some_and(|given| {
+        given.len() == token.len() && given.bytes().zip(token.bytes()).fold(0, |acc, (a, b)| acc | (a ^ b)) == 0
+    })
+}
+
+/// Writes where to connect, readable by this user only.
+pub fn write_connection_file(path: &Path, port: u16, token: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(
+        serde_json::json!({ "port": port, "token": token })
+            .to_string()
+            .as_bytes(),
+    )
+}
+
+type Clients = Arc<Mutex<Vec<(TcpStream, Reply)>>>;
+type OnAction = Arc<dyn Fn(RemoteAction, Reply) + Send + Sync>;
+
+/// The client that sent a request: a line back to it alone, and what its task is tied to.
+#[derive(Clone)]
+pub struct Reply {
+    stream: Arc<Mutex<TcpStream>>,
+    pub caller: Caller,
+}
+
+impl Reply {
+    pub fn send(&self, line: &str) {
+        let mut stream = self.stream.lock().unwrap();
+        let _ = writeln!(stream, "{line}").and_then(|_| stream.flush());
+    }
+}
+
+pub const HELLO: &str = r#"{"type":"hello"}"#;
+
+/// The longest login line read before giving up on a client.
+const MAX_LOGIN: u64 = 4096;
+/// How long a client may take to log in.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(3);
+/// A client that cannot take an event this fast is dropped, so it never holds up the overlay.
+const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// The listening socket and the clients that passed the token check. Dropping it closes both.
+pub struct RemoteHub {
+    port: u16,
+    clients: Clients,
+    closed: Arc<AtomicBool>,
+    on_action: OnAction,
+    /// The latest tasks a remote client started, whose events are followed in full.
+    own: Mutex<VecDeque<String>>,
+}
+
+/// How many tasks a remote client started are remembered.
+const OWN_TASKS: usize = 20;
+
+impl RemoteHub {
+    pub fn start(
+        token: String,
+        on_action: impl Fn(RemoteAction, Reply) + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        let clients: Clients = Arc::default();
+        let closed = Arc::new(AtomicBool::new(false));
+        let on_action: OnAction = Arc::new(on_action);
+        let hub = Hub {
+            token,
+            clients: clients.clone(),
+            closed: closed.clone(),
+            on_action: on_action.clone(),
+        };
+        thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                if hub.closed.load(Ordering::SeqCst) {
+                    break;
+                }
+                let hub = hub.clone();
+                thread::spawn(move || hub.serve(stream));
+            }
+        });
+        Ok(Self { port, clients, closed, on_action, own: Mutex::default() })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Marks a task as started by a remote client.
+    pub fn started(&self, task: &str) {
+        let mut own = self.own.lock().unwrap();
+        own.retain(|known| known != task);
+        own.push_back(task.to_string());
+        if own.len() > OWN_TASKS {
+            own.pop_front();
+        }
+    }
+
+    /// Sends a line from the bridge to every client as `for_remote` makes it, and nothing when it makes none.
+    pub fn relay(&self, line: &str) {
+        let sent = {
+            let own = self.own.lock().unwrap();
+            for_remote(line, |task| own.iter().any(|known| known == task))
+        };
+        if let Some(sent) = sent {
+            self.broadcast(&sent);
+        }
+    }
+
+    /// Sends a line to every client; clients that went away or stopped reading are forgotten.
+    pub fn broadcast(&self, line: &str) {
+        self.clients
+            .lock()
+            .unwrap()
+            .retain_mut(|(client, _)| writeln!(client, "{line}").and_then(|_| client.flush()).is_ok());
+    }
+}
+
+impl Drop for RemoteHub {
+    fn drop(&mut self) {
+        // Closing under the clients lock means a client either registers first and is shut down here,
+        // or registers after and sees the hub closed.
+        let mut clients = self.clients.lock().unwrap();
+        self.closed.store(true, Ordering::SeqCst);
+        let left: Vec<(TcpStream, Reply)> = clients.drain(..).collect();
+        drop(clients);
+        for (client, reply) in left {
+            let _ = client.shutdown(Shutdown::Both);
+            // Told here: on Windows a shutdown does not end a read that another thread waits in (rust-lang/rust#121594).
+            (self.on_action)(RemoteAction::Leave, reply);
+        }
+        // Wakes the listener so it sees it is closed and lets go of the port.
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+    }
+}
+
+#[derive(Clone)]
+struct Hub {
+    token: String,
+    clients: Clients,
+    closed: Arc<AtomicBool>,
+    on_action: OnAction,
+}
+
+impl Hub {
+    /// Adds a client, or disconnects it if the hub has closed; its reads then end at once.
+    fn register(&self, stream: TcpStream, reply: Reply) {
+        let mut clients = self.clients.lock().unwrap();
+        if self.closed.load(Ordering::SeqCst) {
+            let _ = stream.shutdown(Shutdown::Both);
+        } else {
+            clients.push((stream, reply));
+        }
+    }
+
+    fn serve(&self, stream: TcpStream) {
+        let (Ok(reader), Ok(replies)) = (stream.try_clone(), stream.try_clone()) else {
+            return;
+        };
+        let mut reader = BufReader::new(reader);
+        if !self.logs_in(&stream, &mut reader) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        let reply = Reply { stream: Arc::new(Mutex::new(replies)), caller: Caller::default() };
+        self.register(stream, reply.clone());
+        reply.send(HELLO);
+        self.listen(reader, &reply);
+        (self.on_action)(RemoteAction::Leave, reply);
+    }
+
+    /// Takes a client's requests until its connection ends or the hub closes.
+    fn listen(&self, reader: BufReader<TcpStream>, reply: &Reply) {
+        for line in reader.lines().map_while(Result::ok) {
+            if self.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(action) = parse_action(&line) {
+                (self.on_action)(action, reply.clone());
+            }
+        }
+    }
+
+    /// Reads one bounded login line, within the time allowed.
+    fn logs_in(&self, stream: &TcpStream, reader: &mut BufReader<TcpStream>) -> bool {
+        if self.closed.load(Ordering::SeqCst) || stream.set_read_timeout(Some(LOGIN_TIMEOUT)).is_err() {
+            return false;
+        }
+        let mut first = String::new();
+        let complete = reader.take(MAX_LOGIN).read_line(&mut first).is_ok() && first.ends_with('\n');
+        complete && authenticates(&first, &self.token) && stream.set_read_timeout(None).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::callers::{note_leaving, Callers};
+    use crate::live_task::LiveTask;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn mine(task: &str) -> bool {
+        task == "t1"
+    }
+
+    fn remote_view(line: &str) -> Option<Value> {
+        for_remote(line, mine).map(|sent| serde_json::from_str(&sent).unwrap())
+    }
+
+    #[test]
+    fn a_confirm_on_a_remote_clients_own_task_keeps_only_its_question() {
+        let line = r#"{"dir":"event","type":"confirm","task":"t1","id":"c2","question":"Click inside the area?","allow":"Allow","preview":"data:image/png;base64,iVBORw0KGgo=","screen_text":["Cell 3"],"target":"the lit cell"}"#;
+        assert_eq!(
+            remote_view(line),
+            Some(serde_json::json!({"dir":"event","type":"confirm","task":"t1","id":"c2","question":"Click inside the area?"}))
+        );
+        let text = for_remote(line, mine).unwrap();
+        assert!(!text.contains("base64") && !text.contains("Cell 3") && !text.contains("the lit cell"));
+    }
+
+    #[test]
+    fn a_guide_on_a_remote_clients_own_task_has_no_place_on_the_screen() {
+        let line = r#"{"dir":"event","type":"guide","task":"t1","n":1,"total":2,"title":"Click Export, top right","shape":"circle","x":1088,"y":295,"w":116,"h":56,"label":"1 · Click here"}"#;
+        assert_eq!(
+            remote_view(line),
+            Some(serde_json::json!({"dir":"event","type":"guide","task":"t1","n":1,"total":2,"title":"Click Export, top right"}))
+        );
+    }
+
+    #[test]
+    fn a_remote_client_follows_its_own_task_with_titles_reasons_and_result() {
+        for (line, expected) in [
+            (
+                r#"{"dir":"event","type":"step","task":"t1","n":1,"title":"Open File menu","dry":false,"preview":"x"}"#,
+                serde_json::json!({"dir":"event","type":"step","task":"t1","n":1,"title":"Open File menu","dry":false}),
+            ),
+            (
+                r#"{"dir":"event","type":"paused","task":"t1","reason":"You are using the window","resumable":true}"#,
+                serde_json::json!({"dir":"event","type":"paused","task":"t1","reason":"You are using the window","resumable":true}),
+            ),
+            (
+                r#"{"dir":"event","type":"done","task":"t1","summary":"Saved it","steps":3}"#,
+                serde_json::json!({"dir":"event","type":"done","task":"t1","summary":"Saved it","steps":3}),
+            ),
+            (
+                r#"{"dir":"event","type":"failed","task":"t1","reason":"No Export","detail":"nothing changed"}"#,
+                serde_json::json!({"dir":"event","type":"failed","task":"t1","reason":"No Export","detail":"nothing changed"}),
+            ),
+            (r#"{"dir":"event",  "type":"thinking","task":"t1"}"#, serde_json::json!({"dir":"event","type":"thinking","task":"t1"})),
+        ] {
+            assert_eq!(remote_view(line), Some(expected), "{line}");
+        }
+    }
+
+    #[test]
+    fn of_a_task_not_known_as_a_remote_clients_it_learns_only_where_it_stands() {
+        for (line, expected) in [
+            (r#"{"dir":"event","type":"thinking","task":"t9"}"#, Some(serde_json::json!({"dir":"event","type":"thinking","task":"t9"}))),
+            (r#"{"dir":"event","type":"step","task":"t9","n":1,"title":"Reply to Mara","dry":false}"#, None),
+            (r#"{"dir":"event","type":"guide","task":"t9","n":1,"total":2,"title":"Click Export","x":1,"y":2,"w":3,"h":4}"#, None),
+            (
+                r#"{"dir":"event","type":"confirm","task":"t9","id":"c1","question":"Send this reply to Mara?","allow":"Send"}"#,
+                Some(serde_json::json!({"dir":"event","type":"confirm","task":"t9"})),
+            ),
+            (
+                r#"{"dir":"event","type":"paused","task":"t9","reason":"You are using Mail","resumable":true}"#,
+                Some(serde_json::json!({"dir":"event","type":"paused","task":"t9","resumable":true})),
+            ),
+            (r#"{"dir":"event","type":"resumed","task":"t9"}"#, Some(serde_json::json!({"dir":"event","type":"resumed","task":"t9"}))),
+            (
+                r#"{"dir":"event","type":"done","task":"t9","summary":"Sent the reply to Mara","steps":4}"#,
+                Some(serde_json::json!({"dir":"event","type":"done","task":"t9"})),
+            ),
+            (
+                r#"{"dir":"event","type":"failed","task":"t9","reason":"Couldn't open /Users/mara/x.pdf","detail":"d"}"#,
+                Some(serde_json::json!({"dir":"event","type":"failed","task":"t9"})),
+            ),
+            (r#"{"dir":"event","type":"stopped","task":"t9"}"#, Some(serde_json::json!({"dir":"event","type":"stopped","task":"t9"}))),
+        ] {
+            assert_eq!(remote_view(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn events_the_door_does_not_know_keys_area_agreements_and_anything_not_a_task_event_reach_no_remote_client() {
+        for task in ["t1", "t9"] {
+            for line in [
+                format!(r#"{{"dir":"event","type":"heard","task":"{task}","text":"Export this report","final":true}}"#),
+                format!(r#"{{"dir":"event","type":"keys","task":"{task}","active":true}}"#),
+                format!(r#"{{"dir":"event","type":"hands","task":"{task}","state":"busy","agreement":"a1","until_ms":1}}"#),
+                format!(r#"{{"dir":"event","type":"hands","task":"{task}","state":"free","agreement":"a1"}}"#),
+                format!(r#"{{"dir":"event","type":"undone","task":"{task}","summary":"Moved 3 files back"}}"#),
+                format!(r#"{{"dir":"reply","type":"step","task":"{task}","id":"s1","content":[]}}"#),
+                format!(r#"{{"type":"confirm","task":"{task}","question":"Send?"}}"#),
+            ] {
+                assert_eq!(for_remote(&line, mine), None, "{line}");
+            }
+        }
+        for line in [
+            r#"{"dir":"event","type":"thinking"}"#,
+            r#"{"dir":"event","type":"confirm","task":"t1","preview":"data:image/png;base64,iVBOR"#,
+            r#"["confirm",{"preview":"x"}]"#,
+            "not json",
+            "",
+        ] {
+            assert_eq!(for_remote(line, mine), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn no_fixture_event_reaches_a_remote_client_with_a_picture_a_place_or_what_was_heard() {
+        const FIXTURES: &str = include_str!("../../protocol/fixtures.jsonl");
+        const NEVER: [&str; 11] =
+            ["preview", "screen_text", "target", "x", "y", "w", "h", "shape", "label", "text", "agreement"];
+        let mut sent = 0;
+        for line in FIXTURES.lines() {
+            for own in [true, false] {
+                let Some(remote) = for_remote(line, |_| own) else { continue };
+                sent += 1;
+                let remote: Value = serde_json::from_str(&remote).unwrap();
+                let kind = remote["type"].as_str().unwrap();
+                let allowed = remote_fields(kind, own).unwrap();
+                for name in remote.as_object().unwrap().keys() {
+                    assert!(allowed.contains(&name.as_str()) && !NEVER.contains(&name.as_str()), "{name} in {line}");
+                }
+            }
+        }
+        assert!(sent > 10);
+    }
+
+    #[test]
+    fn the_hub_relays_a_task_in_full_only_when_a_remote_client_started_it() {
+        let hub = RemoteHub::start("secret".into(), |_, _| {}).unwrap();
+        let (_stream, mut reader) = connect(hub.port(), "secret");
+        let mut hello = String::new();
+        reader.read_line(&mut hello).unwrap();
+        let step = |task: &str| format!(r#"{{"dir":"event","type":"step","task":"{task}","n":1,"title":"Reply to Mara","dry":false}}"#);
+        let done = |task: &str| format!(r#"{{"dir":"event","type":"done","task":"{task}","summary":"Sent it"}}"#);
+        hub.relay(&step("t1"));
+        hub.started("t1");
+        hub.relay(&step("t1"));
+        hub.relay(r#"{"dir":"event","type":"heard","task":"t1","text":"Export","final":true}"#);
+        hub.relay(&step("t2"));
+        hub.relay(&done("t2"));
+        let mut lines = Vec::new();
+        for _ in 0..2 {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            lines.push(serde_json::from_str::<Value>(line.trim()).unwrap());
+        }
+        assert_eq!(
+            lines,
+            [
+                serde_json::json!({"dir":"event","type":"step","task":"t1","n":1,"title":"Reply to Mara","dry":false}),
+                serde_json::json!({"dir":"event","type":"done","task":"t2"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_hub_remembers_only_the_latest_remote_tasks() {
+        let hub = RemoteHub::start("secret".into(), |_, _| {}).unwrap();
+        for n in 0..=OWN_TASKS {
+            hub.started(&format!("r{n}"));
+        }
+        let own = hub.own.lock().unwrap();
+        assert_eq!(own.len(), OWN_TASKS);
+        assert!(!own.contains(&"r0".to_string()) && own.contains(&format!("r{OWN_TASKS}")));
+    }
+
+    /// What became of a command line from the overlay that `send_command` was given.
+    #[derive(Debug, PartialEq)]
+    enum Sent {
+        /// To the bridge, as the task of the agent whose reply this is.
+        Agents(&'static str),
+        /// Not to the bridge: it named no request that is waited for. The overlay gets this line.
+        Refused(String),
+    }
+
+    /// What `send_command` does with a `drive` from the overlay: it is made only when it names the waiting request. The
+    /// hub then follows the task as `send_command` tells it.
+    fn overlay_sends(line: &str, waiting: &Waiting<&'static str>, hub: &RemoteHub, now: Instant) -> Sent {
+        let (line, asked) = without_request(line.to_string());
+        let reply = match asker(&line, asked.as_deref(), waiting, now) {
+            Asker::NoStart => panic!("not a drive: {line}"),
+            Asker::Agent(reply) => reply,
+            Asker::Lapsed(to_overlay) => return Sent::Refused(to_overlay),
+        };
+        let on_main: crate::hands::OnMain = Arc::new(|_| {});
+        let command = crate::hands::from_webview(&line, Some(reply), &Mutex::default(), 0, &on_main).unwrap();
+        assert!(!command.line.contains("\"remote\""), "the request id reached the bridge: {}", command.line);
+        let (task, reply) = command.remote.unwrap();
+        hub.started(&task);
+        Sent::Agents(reply)
+    }
+
+    const CONFIRM: &str = r#"{"dir":"event","type":"confirm","task":"t1","id":"c1","question":"Send this reply to Mara: 'I accept 120k'?","allow":"Send"}"#;
+
+    fn a_drive(remote: Option<&str>) -> String {
+        let mut drive = serde_json::json!({"dir":"command","type":"drive","task":"t1","text":"Reply to Mara about the offer","mode":"act"});
+        if let Some(id) = remote {
+            drive["remote"] = id.into();
+        }
+        drive.to_string()
+    }
+
+    /// What a remote client hears of the task's confirm: the line it gets before a marker relayed after it.
+    fn heard_of(hub: &RemoteHub, reader: &mut BufReader<TcpStream>) -> String {
+        hub.relay(CONFIRM);
+        hub.relay(r#"{"dir":"event","type":"thinking","task":"marker"}"#);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let mut marker = String::new();
+        reader.read_line(&mut marker).unwrap();
+        assert!(marker.contains("marker"), "{marker}");
+        line
+    }
+
+    fn listening_hub() -> (RemoteHub, TcpStream, BufReader<TcpStream>) {
+        let hub = RemoteHub::start("secret".into(), |_, _| {}).unwrap();
+        let (stream, mut reader) = connect(hub.port(), "secret");
+        let mut hello = String::new();
+        reader.read_line(&mut hello).unwrap();
+        (hub, stream, reader)
+    }
+
+    /// The overlay is told the task was not started, so it does not show one the bridge never got.
+    fn refused() -> Sent {
+        Sent::Refused(serde_json::json!({"dir":"event","type":"stopped","task":"t1"}).to_string())
+    }
+
+    #[test]
+    fn a_drive_that_names_no_request_is_refused_also_while_one_waits() {
+        let (hub, _stream, mut reader) = listening_hub();
+        let waiting = Waiting::default();
+        let t0 = Instant::now();
+        assert_eq!(overlay_sends(&a_drive(None), &waiting, &hub, t0), refused());
+        let id = waiting.hold("reply of the begin", t0).unwrap();
+        assert_eq!(overlay_sends(&a_drive(None), &waiting, &hub, t0), refused());
+        assert!(!heard_of(&hub, &mut reader).contains("120k"));
+        // The overlay turns the request down; the agent is told, once.
+        assert_eq!(waiting.take(&id, t0), Some("reply of the begin"));
+        assert_eq!(waiting.take(&id, t0), None);
+        assert_eq!(serde_json::from_str::<Value>(&rejected(NOT_TAKEN)).unwrap()["type"], "rejected");
+    }
+
+    #[test]
+    fn a_drive_naming_a_request_from_before_the_door_closed_is_refused() {
+        let (hub, _stream, mut reader) = listening_hub();
+        let waiting = Waiting::default();
+        let t0 = Instant::now();
+        let id = waiting.hold("reply on the old door", t0).unwrap();
+        // The person turned other agents off before the overlay took the request up.
+        waiting.clear();
+        assert_eq!(overlay_sends(&a_drive(Some(&id)), &waiting, &hub, t0), refused());
+        assert!(!heard_of(&hub, &mut reader).contains("120k"));
+    }
+
+    #[test]
+    fn only_a_drive_answers_a_request_and_a_refused_one_is_the_line_the_overlay_parses() {
+        let waiting: Waiting<()> = Waiting::default();
+        let drive = r#"{"dir":"command","type":"drive","task":"r1","text":"x","mode":"act"}"#;
+        let Asker::Lapsed(line) = asker(drive, Some("gone"), &waiting, Instant::now()) else { panic!("not refused") };
+        // tests/controller.test.ts feeds the overlay this same line.
+        let overlay_test = r#"{"dir":"event","task":"r1","type":"stopped"}"#;
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), serde_json::from_str::<Value>(overlay_test).unwrap());
+        let stop = r#"{"dir":"command","type":"stop","task":"r1"}"#;
+        assert!(matches!(asker(stop, Some("gone"), &waiting, Instant::now()), Asker::NoStart));
+        // A request id that is not text names no request, even while one waits.
+        let held = Waiting::default();
+        held.hold((), Instant::now()).unwrap();
+        for id in ["7", "null", "{}"] {
+            let (line, asked) = without_request(format!(r#"{{"dir":"command","type":"drive","task":"r1","text":"x","mode":"act","remote":{id}}}"#));
+            assert_eq!(asked.as_deref(), Some(""));
+            assert!(matches!(asker(&line, asked.as_deref(), &held, Instant::now()), Asker::Lapsed(_)));
+        }
+    }
+
+    #[test]
+    fn a_drive_naming_a_request_that_ran_out_of_time_or_a_wrong_one_is_refused() {
+        let (hub, _stream, mut reader) = listening_hub();
+        let waiting = Waiting::default();
+        let t0 = Instant::now();
+        let id = waiting.hold("reply of the begin", t0).unwrap();
+        assert_eq!(overlay_sends(&a_drive(Some(&id)), &waiting, &hub, t0 + ACCEPT_WITHIN), refused());
+        assert!(!heard_of(&hub, &mut reader).contains("120k"));
+        let next = waiting.hold("reply of the next begin", t0 + ACCEPT_WITHIN).unwrap();
+        assert_eq!(overlay_sends(&a_drive(Some("not-the-id")), &waiting, &hub, t0 + ACCEPT_WITHIN), refused());
+        assert_eq!(waiting.take(&next, t0 + ACCEPT_WITHIN), Some("reply of the next begin"));
+    }
+
+    #[test]
+    fn a_drive_that_names_the_waiting_request_in_time_is_the_agents_task() {
+        let (hub, _stream, mut reader) = listening_hub();
+        let waiting = Waiting::default();
+        let t0 = Instant::now();
+        let id = waiting.hold("reply of the begin", t0).unwrap();
+        assert_eq!(
+            overlay_sends(&a_drive(Some(&id)), &waiting, &hub, t0 + Duration::from_secs(1)),
+            Sent::Agents("reply of the begin")
+        );
+        assert!(heard_of(&hub, &mut reader).contains("120k"));
+    }
+
+    #[test]
+    fn one_request_waits_at_a_time_and_a_new_one_may_wait_once_the_old_one_is_over() {
+        let waiting = Waiting::default();
+        let t0 = Instant::now();
+        let first = waiting.hold(1, t0).unwrap();
+        assert_eq!(waiting.hold(2, t0 + Duration::from_secs(1)), Err(2));
+        let second = waiting.hold(3, t0 + ACCEPT_WITHIN).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(waiting.take(&first, t0 + ACCEPT_WITHIN), None);
+        assert_eq!(waiting.take(&second, t0 + ACCEPT_WITHIN), Some(3));
+    }
+
+    #[test]
+    fn the_request_id_is_taken_off_the_line_and_other_lines_pass_unchanged() {
+        let (line, id) = without_request(r#"{"dir":"command","type":"drive","task":"t1","text":"x","mode":"act","remote":"r1"}"#.into());
+        assert_eq!(id.as_deref(), Some("r1"));
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), serde_json::json!({"dir":"command","type":"drive","task":"t1","text":"x","mode":"act"}));
+        for line in [r#"{"dir":"command","type":"stop","task":"t1"}"#, "not json"] {
+            assert_eq!(without_request(line.into()), (line.to_string(), None));
+        }
+    }
+
+    #[test]
+    fn a_remote_client_can_send_only_the_closed_set_of_actions_and_never_hands_or_hands_ready() {
+        let accepted = [
+            r#"{"type":"begin","text":"x","mode":"dry"}"#,
+            r#"{"type":"step","task":"t1","id":"s1","title":"x","code":"print(1)"}"#,
+            r#"{"type":"finish","task":"t1","summary":"ok"}"#,
+            r#"{"type":"stop"}"#,
+            r#"{"type":"set_mode","mode":"guide"}"#,
+            // Extra fields that name the agreement change nothing about what goes out.
+            r#"{"type":"step","task":"t1","id":"s1","title":"x","code":"x","dir":"command","agreement":"a1","ok":true}"#,
+            r#"{"type":"stop","dir":"command","task":"t1","agreement":"a1","ok":true}"#,
+        ];
+        for line in accepted {
+            let action = parse_action(line).unwrap_or_else(|| panic!("refused {line}"));
+            if let Some(request) = action.overlay_request() {
+                let kind = request["type"].as_str().unwrap();
+                assert!(["drive", "stop", "set_mode"].contains(&kind), "{line} -> {kind}");
+                assert!(request.get("agreement").is_none() && request.get("ok").is_none(), "{line}");
+            }
+            if let Some(command) = action.bridge_line() {
+                let command: Value = serde_json::from_str(&command).unwrap();
+                let kind = command["type"].as_str().unwrap();
+                assert!(["step", "finish"].contains(&kind), "{line} -> {kind}");
+                assert!(command.get("agreement").is_none() && command.get("ok").is_none(), "{line}");
+            }
+            assert!(action.overlay_request().is_some() != action.bridge_line().is_some(), "{line}");
+        }
+        for line in [
+            r#"{"type":"hands_ready","task":"t1","agreement":"a1","ok":true}"#,
+            r#"{"dir":"command","type":"hands_ready","task":"t1","agreement":"a1","ok":true}"#,
+            r#"{"type":"hands","task":"t1","state":"free","agreement":"a1"}"#,
+            r#"{"dir":"event","type":"hands","task":"t1","state":"busy","agreement":"a1","until_ms":1}"#,
+            r#"{"type":"keys_ready","task":"t1"}"#,
+            r#"{"type":"answer","task":"t1","id":"c1","allow":true}"#,
+            r#"{"type":"drive","task":"t1","text":"x","mode":"act"}"#,
+            r#"{"type":"run_task","text":"x"}"#,
+            r#"{"type":"start","task":"t1","text":"x"}"#,
+            r#"{"type":"follow_up","task":"t1","text":"x"}"#,
+            r#"{"type":"resume","task":"t1"}"#,
+        ] {
+            assert_eq!(parse_action(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_agent_hears_the_mode_the_task_really_runs_in() {
+        let told = |start| serde_json::from_str::<Value>(&accepted("t1", start)).unwrap();
+        let start = r#"{"dir":"command","type":"drive","task":"t1","text":"x","mode":"dry"}"#;
+        assert_eq!(told(start), serde_json::json!({"type": "accepted", "task": "t1", "mode": "dry"}));
+        assert_eq!(told("no command"), serde_json::json!({"type": "accepted", "task": "t1"}));
+    }
+
+    #[test]
+    fn refuses_a_mode_it_does_not_know() {
+        assert_eq!(parse_action(r#"{"type":"set_mode","mode":"fly"}"#), None);
+    }
+
+    #[test]
+    fn a_client_hears_whether_the_mode_it_asked_for_was_taken_and_why_not() {
+        let answer = |refusal| serde_json::from_str::<Value>(&mode_answer(refusal)).unwrap();
+        assert_eq!(answer(None), serde_json::json!({"type": "mode_set"}));
+        assert_eq!(answer(Some("it clicks nothing")), serde_json::json!({"type": "mode_kept", "reason": "it clicks nothing"}));
+    }
+
+    #[test]
+    fn reads_stop_and_set_mode() {
+        assert_eq!(parse_action(r#"{"type":"stop"}"#), Some(RemoteAction::Stop));
+        assert_eq!(
+            parse_action(r#"{"type":"set_mode","mode":"guide"}"#),
+            Some(RemoteAction::SetMode("guide".into()))
+        );
+    }
+
+    #[test]
+    fn reads_a_begin_with_its_mode_acting_unless_told() {
+        assert_eq!(
+            parse_action(r#"{"type":"begin","text":"Mail it to Dana"}"#),
+            Some(RemoteAction::Begin {
+                text: "Mail it to Dana".into(),
+                mode: "act".into()
+            })
+        );
+        assert_eq!(parse_action(r#"{"type":"begin","text":" "}"#), None);
+        assert_eq!(parse_action(r#"{"type":"begin","text":"x","mode":"fly"}"#), None);
+    }
+
+    #[test]
+    fn a_step_needs_its_task_id_and_code() {
+        let step = r#"{"type":"step","task":"t1","id":"s1","title":"Look","code":"computer.read()"}"#;
+        assert_eq!(
+            parse_action(step),
+            Some(RemoteAction::Step {
+                task: "t1".into(),
+                id: "s1".into(),
+                title: "Look".into(),
+                code: "computer.read()".into()
+            })
+        );
+        assert_eq!(
+            parse_action(r#"{"type":"step","task":"t1","id":"s1","title":"Look","code":" "}"#),
+            None
+        );
+        assert_eq!(
+            parse_action(r#"{"type":"step","task":"t1","title":"Look","code":"x"}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn a_step_and_a_finish_go_to_the_bridge_as_commands_and_nothing_else_does() {
+        let step = parse_action(r#"{"type":"step","task":"t1","id":"s1","title":"Look","code":"x()"}"#).unwrap();
+        let line: Value = serde_json::from_str(&step.bridge_line().unwrap()).unwrap();
+        assert_eq!(
+            line,
+            serde_json::json!({"dir":"command","type":"step","task":"t1","id":"s1","title":"Look","code":"x()"})
+        );
+        let finish = parse_action(r#"{"type":"finish","task":"t1","summary":"Sent"}"#).unwrap();
+        let line: Value = serde_json::from_str(&finish.bridge_line().unwrap()).unwrap();
+        assert_eq!(
+            line,
+            serde_json::json!({"dir":"command","type":"finish","task":"t1","summary":"Sent"})
+        );
+        assert_eq!(RemoteAction::Stop.bridge_line(), None);
+    }
+
+    #[test]
+    fn a_begin_reaches_the_overlay_as_a_drive_and_a_stop_starts_nothing() {
+        let begin = parse_action(r#"{"type":"begin","text":"Mail it","mode":"guide"}"#).unwrap();
+        assert!(begin.starts_task());
+        assert_eq!(
+            begin.overlay_request(),
+            Some(serde_json::json!({"type":"drive","text":"Mail it","mode":"guide"}))
+        );
+        assert!(!RemoteAction::Stop.starts_task());
+        assert_eq!(
+            RemoteAction::Stop.overlay_request(),
+            Some(serde_json::json!({"type":"stop"}))
+        );
+    }
+
+    #[test]
+    fn a_step_and_a_finish_never_reach_the_overlay() {
+        let step = parse_action(r#"{"type":"step","task":"t1","id":"s1","title":"","code":"x()"}"#).unwrap();
+        assert_eq!(step.overlay_request(), None);
+        assert!(!step.starts_task());
+        let finish = parse_action(r#"{"type":"finish","task":"t1","summary":""}"#).unwrap();
+        assert_eq!(finish.overlay_request(), None);
+    }
+
+    #[test]
+    fn only_a_reply_line_names_a_client_to_answer() {
+        assert_eq!(
+            reply_id(r#"{"dir":"reply","type":"step_result","id":"s1"}"#),
+            Some("s1".into())
+        );
+        assert_eq!(reply_id(r#"{"dir":"event","type":"step","id":"s1"}"#), None);
+        assert_eq!(reply_id("garbage"), None);
+    }
+
+    #[test]
+    fn ignores_anything_else() {
+        assert_eq!(parse_action("garbage"), None);
+        assert_eq!(parse_action(r#"{"type":"answer","allow":true}"#), None);
+    }
+
+    #[test]
+    fn a_token_is_long_and_differs_each_time() {
+        let (a, b) = (new_token(), new_token());
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn only_the_exact_token_authenticates() {
+        assert!(authenticates(r#"{"token":"abc"}"#, "abc"));
+        assert!(!authenticates(r#"{"token":"abd"}"#, "abc"));
+        assert!(!authenticates("abc", "abc"));
+    }
+
+    /// True for a connection the other side closed; false for a timeout.
+    fn closed(result: std::io::Result<usize>) -> bool {
+        use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
+        match result {
+            Ok(0) => true,
+            Err(error) => matches!(error.kind(), ConnectionReset | ConnectionAborted),
+            Ok(_) => false,
+        }
+    }
+
+    fn connect(port: u16, token: &str) -> (TcpStream, BufReader<TcpStream>) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        writeln!(stream, r#"{{"token":"{token}"}}"#).unwrap();
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        (stream, reader)
+    }
+
+    #[test]
+    fn a_client_with_the_token_can_start_a_task_and_hears_events() {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let hub = RemoteHub::start("secret".into(), move |action, _reply| {
+            tx.lock().unwrap().send(action).unwrap()
+        })
+        .unwrap();
+        let (mut stream, mut reader) = connect(hub.port(), "secret");
+        let mut hello = String::new();
+        reader.read_line(&mut hello).unwrap();
+        writeln!(stream, r#"{{"type":"stop"}}"#).unwrap();
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), RemoteAction::Stop);
+        hub.broadcast(r#"{"dir":"event","type":"thinking","task":"t1"}"#);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), r#"{"dir":"event","type":"thinking","task":"t1"}"#);
+    }
+
+    #[test]
+    fn a_client_without_the_token_is_dropped_and_cannot_act() {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let hub = RemoteHub::start("secret".into(), move |action, _reply| {
+            tx.lock().unwrap().send(action).unwrap()
+        })
+        .unwrap();
+        let (mut stream, mut reader) = connect(hub.port(), "wrong");
+        let _ = writeln!(stream, r#"{{"type":"stop"}}"#);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        hub.broadcast("event");
+        let mut line = String::new();
+        assert_eq!(reader.read_line(&mut line).unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn a_client_with_the_token_is_greeted_so_it_knows_it_got_in() {
+        let hub = RemoteHub::start("secret".into(), |_, _| {}).unwrap();
+        let (_stream, mut reader) = connect(hub.port(), "secret");
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), r#"{"type":"hello"}"#);
+    }
+
+    #[test]
+    fn a_reply_reaches_the_client_that_asked() {
+        let hub = RemoteHub::start("secret".into(), |_, reply: Reply| {
+            reply.send(r#"{"type":"accepted","task":"t1"}"#)
+        })
+        .unwrap();
+        let (mut stream, mut reader) = connect(hub.port(), "secret");
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        writeln!(stream, r#"{{"type":"begin","text":"x"}}"#).unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), r#"{"type":"accepted","task":"t1"}"#);
+    }
+
+    #[test]
+    fn a_client_that_disconnects_or_whose_door_closes_leaves_the_task_it_asked_for() {
+        for (door_closes, before_it_began) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (tx, heard) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            let hub = RemoteHub::start("secret".into(), move |action, reply| {
+                let say = |what: String| drop(tx.lock().unwrap().send((what, reply.clone(), thread::current().id())));
+                if let Some(action) = note_leaving(action, &reply, || say("left".into())) {
+                    say(format!("{action:?}"));
+                }
+            })
+            .unwrap();
+            let (mut stream, _) = connect(hub.port(), "secret");
+            writeln!(stream, r#"{{"type":"begin","text":"Mail it"}}"#).unwrap();
+            let (begin, asked, _) = heard.recv_timeout(WAIT).unwrap();
+            assert!(begin.starts_with("Begin"), "{begin}");
+            let (mut callers, mut live) = (Callers::default(), LiveTask::default());
+            let drive = r#"{"dir":"command","type":"drive","task":"t1","text":"Mail it","mode":"act"}"#;
+            let begins = |callers: &mut Callers, live: &mut LiveTask| {
+                live.sent(drive, 0);
+                callers.began("t1", asked.caller.clone());
+            };
+            if !before_it_began {
+                begins(&mut callers, &mut live);
+                assert_eq!(callers.ending(&mut live, 0), None);
+            }
+            let _still_open: (Option<RemoteHub>, Option<TcpStream>) = if door_closes {
+                drop(hub);
+                (None, Some(stream))
+            } else {
+                drop(stream);
+                (Some(hub), None)
+            };
+            let row = format!("door closes: {door_closes}, before the task began: {before_it_began}");
+            if door_closes {
+                // On Windows the client's reading thread may sleep on, so whoever closes the door has to say it.
+                let closer = thread::current().id();
+                assert!(heard.try_iter().any(|(what, _, by)| what == "left" && by == closer), "{row}");
+            } else {
+                let left = heard.recv_timeout(WAIT).map(|(what, _, _)| what);
+                assert_eq!(left.as_deref(), Ok("left"), "{row}");
+            }
+            if before_it_began {
+                begins(&mut callers, &mut live);
+            }
+            assert!(callers.ending(&mut live, 0).is_some(), "{row}");
+        }
+    }
+
+    #[test]
+    fn an_agent_that_gives_its_task_up_leaves_that_one_and_not_the_next_it_asks_for() {
+        let (tx, heard) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let hub = RemoteHub::start("secret".into(), move |action, reply| {
+            note_leaving(action, &reply, || {});
+            tx.lock().unwrap().send(reply).unwrap();
+        })
+        .unwrap();
+        let (mut stream, _reader) = connect(hub.port(), "secret");
+        let (mut callers, mut live) = (Callers::default(), LiveTask::default());
+        for task in ["t1", "t2"] {
+            writeln!(stream, r#"{{"type":"begin","text":"Mail it"}}"#).unwrap();
+            let asked = heard.recv_timeout(WAIT).unwrap();
+            live.sent(&format!(r#"{{"dir":"command","type":"drive","task":"{task}","text":"Mail it"}}"#), 0);
+            callers.began(task, asked.caller);
+            assert_eq!(callers.ending(&mut live, 0), None);
+            writeln!(stream, r#"{{"type":"leave"}}"#).unwrap();
+            heard.recv_timeout(WAIT).unwrap();
+            let stop = callers.ending(&mut live, 0).unwrap();
+            assert!(stop.contains(&format!(r#""task":"{task}""#)), "{stop}");
+        }
+    }
+
+    #[test]
+    fn closing_the_hub_disconnects_its_clients() {
+        let hub = RemoteHub::start("secret".into(), |_, _| {}).unwrap();
+        let (_stream, mut reader) = connect(hub.port(), "secret");
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        drop(hub);
+        line.clear();
+        assert!(closed(reader.read_line(&mut line)));
+    }
+
+    #[test]
+    fn a_client_that_logs_in_while_the_hub_closes_is_disconnected() {
+        let hub = RemoteHub::start("secret".into(), |_, _| {}).unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", hub.port())).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        // Lets the hub accept the connection and wait for the token before it closes.
+        thread::sleep(Duration::from_millis(200));
+        drop(hub);
+        let _ = writeln!(stream, r#"{{"token":"secret"}}"#);
+        let mut line = String::new();
+        assert!(closed(BufReader::new(stream).read_line(&mut line)), "got {line:?}");
+    }
+
+    #[test]
+    fn a_closed_hub_takes_no_new_requests_even_with_the_old_token() {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let hub = RemoteHub::start("secret".into(), move |action, _| {
+            tx.lock().unwrap().send(action).unwrap()
+        })
+        .unwrap();
+        let port = hub.port();
+        drop(hub);
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = writeln!(stream, r#"{{"token":"secret"}}"#);
+            let _ = writeln!(stream, r#"{{"type":"stop"}}"#);
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn a_login_line_that_never_ends_is_cut_off() {
+        let hub = RemoteHub::start("secret".into(), |_, _| {}).unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", hub.port())).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let _ = stream.write_all(&vec![b'a'; 64 * 1024]);
+        let mut rest = Vec::new();
+        assert!(closed(std::io::Read::read_to_end(&mut stream, &mut rest)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_connection_file_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("mcp.json");
+        write_connection_file(&path, 4242, "secret").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            (value["port"].as_u64(), value["token"].as_str()),
+            (Some(4242), Some("secret"))
+        );
+    }
+
+    #[test]
+    fn another_agents_request_brings_an_edit_by_hand_into_force_only_while_no_task_runs() {
+        let mut looked = 0;
+        let turned_down = judged(true, || {
+            looked += 1;
+            None
+        });
+        assert_eq!((turned_down, looked), (Some(rejected("busy")), 0), "the task that runs goes on");
+        let judge = |shared: Option<&str>| judged(false, || shared.map(String::from));
+        assert_eq!(judge(Some("")), Some(rejected(NO_SHARED_APP)));
+        assert_eq!((judge(Some("Mail")), judge(None)), (None, None));
+    }
+
+    #[test]
+    fn a_task_from_another_agent_is_turned_down_when_busy_or_when_private_mode_has_no_app() {
+        let reason = |busy, shared| {
+            rejection(busy, shared)
+                .map(|line| serde_json::from_str::<serde_json::Value>(&line).unwrap()["reason"].clone())
+        };
+        assert_eq!(reason(true, None), Some("busy".into()));
+        assert_eq!(reason(false, Some("")), Some(NO_SHARED_APP.into()));
+        assert_eq!(reason(true, Some("")), Some(NO_SHARED_APP.into()));
+        assert_eq!(rejection(false, None), None);
+        assert_eq!(rejection(false, Some("Mail")), None);
+        assert_eq!(
+            rejection(true, Some("Mail")).unwrap(),
+            r#"{"reason":"busy","type":"rejected"}"#
+        );
+    }
+
+    fn drive(n: u32) -> Value {
+        serde_json::json!({"type": "drive", "text": format!("t{n}"), "mode": "act"})
+    }
+
+    #[test]
+    fn a_request_before_the_bar_page_listens_is_held_and_handed_over_in_order_once_it_does() {
+        let (mut inbox, now) = (BarInbox::default(), Instant::now());
+        let stop = serde_json::json!({"type": "stop"});
+        assert_eq!(inbox.take(drive(1), Some("r1".into()), now), (None, vec![]));
+        assert_eq!(inbox.take(stop.clone(), None, now), (None, vec![]));
+        let (fresh, old) = inbox.listening(now + Duration::from_secs(1));
+        let sent: Vec<_> = fresh.iter().map(|held| (held.request.clone(), held.start.clone())).collect();
+        assert_eq!(sent, vec![(drive(1), Some("r1".to_string())), (stop, None)]);
+        assert!(old.is_empty());
+        assert_eq!(inbox.take(drive(2), None, now), (Some(drive(2)), vec![]));
+        assert_eq!(inbox.listening(now), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_request_held_as_long_as_its_client_waits_or_longer_is_dropped_and_a_start_is_named_to_turn_it_down() {
+        let (mut inbox, now) = (BarInbox::default(), Instant::now());
+        inbox.take(drive(1), Some("r1".into()), now);
+        inbox.take(serde_json::json!({"type": "set_mode", "mode": "guide"}), None, now);
+        inbox.take(drive(2), Some("r2".into()), now + Duration::from_secs(3));
+        let (fresh, old) = inbox.listening(now + ACCEPT_WITHIN);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].start.as_deref(), Some("r2"));
+        assert_eq!(old, vec!["r1".to_string()]);
+    }
+
+    #[test]
+    fn the_held_requests_are_bounded_the_oldest_goes_first_and_a_start_that_goes_is_named() {
+        let (mut inbox, now) = (BarInbox::default(), Instant::now());
+        assert_eq!(inbox.take(drive(0), Some("r0".into()), now), (None, vec![]));
+        for n in 1..HELD_MAX as u32 {
+            assert_eq!(inbox.take(serde_json::json!({"n": n}), None, now), (None, vec![]));
+        }
+        assert_eq!(inbox.take(serde_json::json!({"n": 99}), None, now), (None, vec!["r0".to_string()]));
+        let (fresh, _) = inbox.listening(now);
+        assert_eq!(fresh.len(), HELD_MAX);
+        assert_eq!(fresh[0].request, serde_json::json!({"n": 1}));
+    }
+
+    #[test]
+    fn a_person_who_starts_the_app_again_gets_the_bar_once_the_page_listens_however_late() {
+        let (mut inbox, now) = (BarInbox::default(), Instant::now());
+        assert!(!inbox.open());
+        // The door for other agents closing is not about the person.
+        inbox.clear();
+        assert_eq!(inbox.listening(now + ACCEPT_WITHIN * 3), (vec![], vec![]));
+        assert_eq!((inbox.open_was_asked(), inbox.open_was_asked()), (true, false));
+        assert!(inbox.open());
+        assert!(!inbox.open_was_asked());
+    }
+
+    #[test]
+    fn clearing_forgets_what_is_held() {
+        let (mut inbox, now) = (BarInbox::default(), Instant::now());
+        inbox.take(serde_json::json!({"type": "stop"}), None, now);
+        inbox.clear();
+        assert_eq!(inbox.listening(now), (vec![], vec![]));
+    }
+}

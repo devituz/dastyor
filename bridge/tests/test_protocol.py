@@ -1,0 +1,71 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from dastyor_bridge import protocol
+from dastyor_bridge.redact import Redactor
+
+FIXTURES = [
+    json.loads(line)
+    for line in (Path(__file__).parents[2] / "protocol" / "fixtures.jsonl").read_text(encoding="utf-8").splitlines()
+    if line.strip()
+]
+# hands_ready answers a ``hands`` event, which this bridge never sends.
+COMMANDS = [f for f in FIXTURES if f["dir"] == "command" and f["type"] != "hands_ready"]
+EVENTS = [f for f in FIXTURES if f["dir"] == "event"]
+
+
+@pytest.mark.parametrize("fixture", COMMANDS, ids=lambda f: f["type"])
+def test_parses_every_command_fixture(fixture):
+    command = protocol.parse_command(json.dumps(fixture))
+    assert command is not None
+    assert command.type == fixture["type"]
+
+
+@pytest.mark.parametrize("fixture", EVENTS, ids=lambda f: f["type"])
+def test_encodes_every_event_fixture_unchanged(fixture):
+    fields = {k: v for k, v in fixture.items() if k not in ("dir", "type")}
+    event = protocol.Event(fixture["type"], fields)
+    assert json.loads(protocol.encode_event(event, Redactor(()).scrub)) == fixture
+
+
+def test_encoded_event_keeps_text_in_other_languages_as_written():
+    event = protocol.Event("done", {"task": "t1", "summary": "Gespeichert unter Downloads → Café", "steps": 1})
+    assert "Downloads → Café" in protocol.encode_event(event, Redactor(()).scrub)
+
+
+def test_encoded_event_is_a_single_line():
+    event = protocol.Event("failed", {"task": "t1", "reason": "line one\nline two", "detail": ""})
+    assert "\n" not in protocol.encode_event(event, Redactor(()).scrub)
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["", "not json", "[]", '{"dir":"command","type":"teleport"}', '{"dir":"event","type":"done","task":"t1"}'],
+)
+def test_rejects_lines_that_are_not_known_commands(line):
+    assert protocol.parse_command(line) is None
+
+
+def test_start_requires_text_and_a_known_mode():
+    assert protocol.parse_command('{"dir":"command","type":"start","task":"t1","mode":"act"}') is None
+    assert protocol.parse_command('{"dir":"command","type":"start","task":"t1","text":"x","mode":"fly"}') is None
+
+
+@pytest.mark.parametrize("kind", ["drive", "set_mode"])
+def test_background_is_a_boolean_on_the_commands_that_carry_a_mode(kind):
+    command = dict(dir="command", type=kind, task="t1", text="x", mode="act")
+    assert protocol.parse_command(json.dumps({**command, "background": True})).fields["background"] is True
+    assert protocol.parse_command(json.dumps({**command, "background": "yes"})) is None
+
+
+def test_drive_carries_its_fields():
+    command = protocol.parse_command('{"dir":"command","type":"drive","task":"t1","text":"Export","mode":"dry"}')
+    assert (command.task, command.text, command.mode) == ("t1", "Export", "dry")
+
+
+@pytest.mark.parametrize("kind", ["start", "follow_up", "private_mode", "set_live_voice"])
+def test_a_command_of_a_part_this_bridge_does_not_have_is_no_command(kind):
+    line = json.dumps({"dir": "command", "type": kind, "task": "t1", "text": "Export", "mode": "act", "on": True})
+    assert protocol.parse_command(line) is None

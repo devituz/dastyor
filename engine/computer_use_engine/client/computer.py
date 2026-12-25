@@ -1,0 +1,1283 @@
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Human intent: a desktop, an application with optional window scope, or a control."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import re
+import sys
+import time
+import weakref
+from functools import wraps
+from typing import Literal
+from urllib.parse import quote
+from uuid import uuid4
+
+from computer_use.diagnostics import local_failure
+from computer_use.errors import ComputerUseError
+from computer_use.identity import freeze_result
+from computer_use.interaction.agent.requests import (
+    ActOnElement,
+    CloseWindow,
+    DiscoverApps,
+    DiscoverWindows,
+    ObserveDesktop,
+    ObserveDrag,
+    ObserveElement,
+    ObserveText,
+    ObserveUI,
+    ReopenApplication,
+    ResolveElement,
+    UIKeyboard,
+    UIPointer,
+)
+from computer_use.interaction.requests import ComputerInput
+from computer_use.interaction.write.request.observation import POSTWRITE_VIEW
+from computer_use.native.contracts import Intent
+from computer_use.protocol.captures import discard_visual_text
+from computer_use.protocol.primitives import nonempty
+from computer_use.protocol.validation import normalize_key, validate_paste_text, validate_text
+from computer_use.session import events
+from computer_use.session.capture_options import settle_reported_scope, settle_scope, visual_text_scope
+from computer_use.session.events import drag_result_completed
+from computer_use.session.operations import operation
+from computer_use.session.results import displayed_read
+from computer_use.types import DragFeedback
+
+from ..visual.index import build_visual_index, visual_frame_id
+from ..visual.model import VisualIndex, VisualRef
+from ..visual.render import render_marks
+from . import parameters
+from .execution import on_session, session_executor, synchronous
+from .handles import handle_created
+from .host import global_input_allowed
+from .targets import Target, as_target, check_previewed_click, image_target, retained_window_ref, target_request
+from .touch import touch_gesture
+from .visual import VisualElement
+
+_DRAG_STATE_TIMEOUT_SECONDS = 2
+_UNTIL_TEXT_PAUSE_SECONDS = 0.1
+# What may stand between two words, as it is and as JSON or an address writes it: a space, a line break, a control
+# character, "+", a quote or a backslash. Any run of these equals any other, and a pattern takes a run whole (++):
+# with more than one way to divide a run, a long text shown in part would take exponential time.
+_SEPARATOR = (
+    r"""[\s+"\x00-\x1f\x7f-\x9f]|(?:\\|%(?:25)?5[Cc])(?:[bfnrt]|u[0-9a-f]{4})?"""
+    r"""|%(?:25)?(?:[01][0-9A-Fa-f]|2[02Bb]|7[Ff])|%[Cc]2%[89][0-9A-Fa-f]|%[Ee]2%80%[Aa][89]"""
+)
+
+
+def _remember_typed(controller, args):
+    """Keep the last text typed, in memory only, so that a wait does not take it for a result (_Awaited)."""
+    if args and isinstance(args.get("text"), str):
+        controller.last_typed_text = args["text"].strip()
+
+
+class _Awaited:
+    """The text a read waits for, told apart from the same words inside the text that was typed last.
+
+    A search is at once in the window title, the tab, the address bar and the page's own search box, long before
+    any result. Those copies hold the whole typed text, so a match inside the whole typed text does not count. An
+    address may show a space as "+" and any character but a letter or digit of ASCII as %XX, and a read writes a
+    value with a quote, a backslash or a line break in it as JSON.
+    """
+
+    def __init__(self, text, typed):
+        words, typed_words = ([word for word in re.split(f"(?:{_SEPARATOR})+", each) if word] for each in (text, typed))
+        self.text, self._copies, self.only_typed = text, None, False
+        self.is_typed = text in typed and words == typed_words
+        if text in typed and not self.is_typed:
+            self._copies = re.compile(f"(?:{_SEPARATOR})++".join(
+                "".join(map(self._as_shown, re.findall(r"[A-Za-z0-9]+|.", word))) for word in typed_words
+            ))
+
+    @staticmethod
+    def _as_shown(part):
+        code = quote(part, safe="", errors="replace")
+        return part if code == part else f"(?:{re.escape(part)}|(?i:{code}))"
+
+    def is_in(self, shown):
+        found = self.text in shown
+        if found and self._copies is not None:
+            found = self.text in self._copies.sub("\0", shown)
+            self.only_typed = not found
+        else:
+            self.only_typed = False
+        return found
+
+
+def observation_state(state=None, *, document=None):
+    if document is not None:
+        from computer_use.session.observation import lazy_observation
+
+        return lazy_observation(document, (state or {}).get("screenshot"))
+    from computer_use.session.observation import CapturedTextDocument, lazy_observation
+
+    return lazy_observation(
+        CapturedTextDocument(state["text"]),
+        state.get("screenshot"),
+        details_document=CapturedTextDocument(state.get("details", state["text"])),
+    )
+
+
+def _text(text, paste=False, *, controller=None):
+    try:
+        if paste:
+            validate_paste_text(text)
+        else:
+            platform = getattr(getattr(controller, "transport", None), "platform", None)
+            windows = platform == "windows" or platform is None and sys.platform == "win32"
+            validate_text(text, windows=windows)
+            if windows:
+                # One Return character per line break, including CRLF. Keep
+                # native UTF-16 progress aligned with the bound input payload.
+                return text.replace("\r\n", "\r").replace("\n", "\r")
+        return text
+    except Exception as error:
+        raise local_failure(str(error)) from error
+
+
+def _key(key, controller):
+    platform = getattr(controller.transport, "platform", None)
+    try:
+        macos = platform == "macos" or (platform is None and sys.platform == "darwin")
+        windows = platform == "windows" or (platform is None and sys.platform == "win32")
+        return normalize_key(key, macos=macos, windows=windows)
+    except Exception as error:
+        raise local_failure(str(error)) from error
+
+
+def _window(window):
+    if window is not None:
+        parameters.reference(window, "window reference")
+
+
+def _app_type(candidate):
+    if candidate is None:
+        return App
+    if not isinstance(candidate, type) or not issubclass(candidate, App):
+        raise TypeError("app_class must be an App subclass")
+    return candidate
+
+
+class Computer:
+    """Operate the desktop."""
+
+    def __init__(self, *, allow_global_input=True, app_provider=None):
+        """Create a session. app_provider may return an App subclass for a selector or catalogue identifier.
+
+        On macOS only direct Computer input methods use global events.
+        """
+        from .factory import session_controller
+
+        if allow_global_input is not True and allow_global_input is not False:
+            raise TypeError("allow_global_input must be a boolean")
+        self._app_provider = app_provider
+        self._executor = session_executor()
+
+        def create():
+            controller = session_controller(allow_global_input=allow_global_input and global_input_allowed())
+            # Client construction binds this controller to its owning session executor.
+            # pylint: disable-next=protected-access
+            controller._executor = self._executor
+            self._executor.register(controller)
+            return controller
+
+        try:
+            self._controller = self._executor.call(create)
+        except BaseException:
+            self._executor.close_if_owned()
+            raise
+        self._apps = weakref.WeakValueDictionary()
+
+    def close(self):
+        self._executor.close_client(self._controller)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    @on_session
+    def app(self, selector=None, *, window_title=None, app_class=None):
+        """Bind a handle using the explicit App subclass or, for an app selector, the configured provider."""
+        if window_title is not None:
+            if selector is not None:
+                raise local_failure("select either an application or an exact window title")
+            try:
+                nonempty(window_title, "window_title")
+            except ValueError as error:
+                raise local_failure(str(error)) from error
+            if len(window_title.encode("utf-16-le", errors="surrogatepass")) > 8188:
+                raise local_failure("window_title exceeds 4094 UTF-16 units")
+            cls = _app_type(app_class)
+            return cls(self._controller, {"selector": window_title}, _internal=True, window_title=window_title)
+        # Exact types preserve scalar validation and identity contracts.
+        # pylint: disable-next=unidiomatic-typecheck
+        if type(selector) is int:
+            parameters.reference(selector, "application reference")
+            scope, key = self._controller.interfaces.application(selector), ("reference", selector)
+        elif isinstance(selector, str):
+            try:
+                nonempty(selector, "selector")
+            except Exception as error:
+                raise local_failure(str(error)) from error
+            scope, key = dict(selector=selector), ("selector", selector)
+        else:
+            raise local_failure(
+                "app expects an integer reference or application selector string",
+            )
+        if app_class is None and self._app_provider is not None:
+            identity = selector if isinstance(selector, str) else scope.get("_identifier")
+            if identity:
+                app_class = self._app_provider(identity)
+        cls = _app_type(app_class)
+        key = (*key, cls)
+        app = self._apps.get(key)
+        # A new lookup may outlive the prior driver or process. Previously
+        # returned handles keep their original identity.
+        if app is not None and isinstance(selector, str):
+            running = self._controller.state(app).running
+            if running is not None:
+                if running.session != self._controller.transport.session or (
+                    selector != running.application
+                    and self._controller.interfaces.windows.application_ended(running.session, running.application)
+                ):
+                    app = None
+        if app is None:
+            app = cls(self._controller, scope, _internal=True)
+            self._apps[key] = app
+        return app
+
+    @displayed_read
+    @synchronous
+    def list_apps(self):
+        """Print and return application choices with id, display_name, and is_running fields."""
+        return operation(lambda: self._controller.run(DiscoverApps()))
+
+    @displayed_read
+    @synchronous
+    def list_windows(self, *, app_name):
+        """Print and return visible macOS windows for a display name or unique exact running-app alias."""
+        try:
+            nonempty(app_name, "app_name")
+        except ValueError as error:
+            raise local_failure(str(error)) from error
+        return operation(lambda: self._controller.run(DiscoverWindows(app_name)))
+
+    @displayed_read
+    @synchronous
+    def read(self, *, view="both", full=False, visual="never"):
+        """Display and return the desktop observation.
+
+        With ``view="tree"``, the observation text shows the same application
+        IDs, names and running states as ``list_apps()``. The image and both
+        views include a desktop screenshot. Desktop reads accept the same
+        ``visual`` modes as ``App.read`` and skip OCR in all three.
+        """
+        parameters.view(view, full)
+        if visual not in ("auto", "always", "never"):
+            raise local_failure("visual must be auto, always, or never")
+        return operation(lambda: self._controller.run(ObserveDesktop(view, full)))
+
+    @synchronous
+    def click(self, options=None, *, at=None, target=None, observe="default"):
+        """Click a screen point, or on macOS and Windows expose the target window and click its point or element.
+
+        observe="none": no read is made after the click (by default one is: on Windows an image, captured after a
+        rendering grace). For a caller that reads the window itself. Every check before the click is the same.
+        """
+        if (at is None) == (target is None):
+            raise local_failure("click expects exactly one of at or target")
+        if observe not in ("default", "none"):
+            raise local_failure('observe must be "default" or "none"')
+        point = self._input_point(target if target is not None else at)
+        if isinstance(point, Target):
+            check_previewed_click(point)
+        action = self._global_input("click", parameters.click(options), (point,))
+        return action if observe == "default" else _with_postwrite_view(observe, action)
+
+    @synchronous
+    def scroll(self, direction, *, at=None, target=None, pages=1):
+        parameters.scroll(direction, pages)
+        if (at is None) == (target is None):
+            raise local_failure("scroll expects exactly one of at or target")
+        point = self._input_point(target if target is not None else at)
+        return self._global_input("scroll", {"direction": direction, "pages": pages}, (point,))
+
+    @synchronous
+    def drag(self, start, end):
+        points = self._input_point(start), self._input_point(end)
+        if points[0] == points[1]:
+            raise local_failure("drag start and end must differ")
+        return self._global_input("drag", {}, points)
+
+    @on_session
+    def gesture(self, start=None):
+        """Plan a touchscreen gesture on this device. Input starts only at perform()."""
+        return touch_gesture(self._controller, None, start)
+
+    @synchronous
+    async def begin_drag(self, start, *, timeout=30):
+        """Hold the left button on a capable desktop driver; timeout is 1..60 seconds."""
+        numeric_timeout = not isinstance(timeout, bool) and isinstance(timeout, (int, float))
+        if not numeric_timeout or not math.isfinite(timeout) or not 1 <= timeout <= 60:
+            raise local_failure("begin_drag timeout must be a finite number from 1 to 60 seconds")
+        point = self._input_point(start)
+        gesture_id = str(uuid4())
+        await self._global_input("drag_begin", {"gestureId": gesture_id, "timeoutMs": int(timeout * 1000)}, (point,))
+        self._executor.register_held_drag(self._controller, gesture_id)
+        return DragGesture(
+            self._controller, gesture_id, self._input_point, self._global_input, _internal=True,
+        )
+
+    @synchronous
+    def type_text(self, text):
+        """Type into the OS's current receiver, without selecting or focusing one."""
+        text = _text(text, controller=self._controller)
+        return self._global_input("insert", {"text": text})
+
+    @synchronous
+    def press_key(self, key):
+        return self._global_input("key", {"key": _key(key, self._controller)})
+
+    @synchronous
+    def paste(self, text):
+        _text(text, paste=True)
+        return self._global_input("paste", {"text": text})
+
+    @on_session
+    def point(self, at):
+        """Retain a point in the last delivered desktop image, including its scale."""
+        return image_target(self._controller, None, parameters.point(at))
+
+    def _input_point(self, value):
+        return parameters.screen_point(value) if isinstance(value, tuple) else as_target(self._controller, value)
+
+    def _global_input(self, intent, args, points=()):
+        _remember_typed(self._controller, args)
+        return operation(lambda: self._controller.run(ComputerInput(Intent(intent, args, global_input=True), points)))
+
+
+async def _with_postwrite_view(view, action):
+    token = POSTWRITE_VIEW.set(view)
+    try:
+        return await action
+    finally:
+        POSTWRITE_VIEW.reset(token)
+
+
+async def _with_reported_settle(action):
+    with settle_reported_scope():
+        return await action
+
+
+class DragGesture:
+    """One bounded global or window-directed left-button pair; observation remains available."""
+
+    def __init__(self, controller=None, gesture_id=None, input_point=None, send_input=None, *,
+                 app=None, window=None, _internal=False):
+        if not _internal:
+            raise TypeError("DragGesture requires Computer.begin_drag() or App.begin_drag()")
+        self._controller = controller
+        self._executor = executor_for_controller(controller)
+        # Computer owns target resolution and input dispatch; the handle owns
+        # the held gesture's lifecycle using those bound operations.
+        self._input_point = input_point
+        self._send_input = send_input
+        self._gesture_id = gesture_id
+        self._transport = controller.transport
+        self._session_identity = self._transport.session_identity
+        self._released = False
+        self._release_result = None
+        self._release_failure = None
+        self._app, self._window = app, window
+
+    @synchronous
+    async def move_to(self, target):
+        """Move with the left button held; target is the pointer endpoint, not object position."""
+        return await self._move(target)
+
+    async def _move(self, target):
+        if self._released:
+            raise local_failure("this drag gesture has already been released")
+        with self._retain_session():
+            point = self._input_point(target)
+            return await self._send_input("drag_move", {"gestureId": self._gesture_id}, (point,))
+
+    @displayed_read
+    @synchronous
+    async def status(self):
+        """Print and return the sampled native state and remaining time of this hold."""
+        state = await self._status()
+        drag_result_completed(state, scope="app" if self._app is not None else "global", window=self._window)
+        return state
+
+    async def _status(self):
+        # Bound pipeline setup and native sampling together, on the original
+        # connection. A state read never reconnects or renews the gesture.
+        async with asyncio.timeout(_DRAG_STATE_TIMEOUT_SECONDS):
+            with self._retain_session():
+                return await operation(lambda: self._controller.run(ObserveDrag(self._gesture_id)))
+
+    @displayed_read
+    @synchronous
+    async def move_and_observe(self, target, *, app=None, window=None):
+        """Move once, read the app image, then sample native state. Display and return the feedback.
+
+        This does not release or renew the gesture. A failed suffix preserves
+        the executed move in ``error.drag_feedback`` and does not replay input.
+        """
+        if self._app is not None:
+            if app is not None and app is not self._app and getattr(app, "_bound_app", None) is not self._app:
+                raise local_failure("App drag observation must use its original App", "stale_target")
+            if window is not None and window != self._window:
+                raise local_failure("App drag observation must use its original window", "stale_target")
+            app, window = self._app, self._window
+        # These handles share this module's controller binding, not a public accessor.
+        # pylint: disable-next=protected-access
+        if not isinstance(app, App) or app._controller is not self._controller:
+            raise local_failure("drag observation requires an App from this Computer session")
+        _window(window)
+        action = observation = None
+        stage = "move"
+        try:
+            with self._retain_session():
+                action = await self._move(target)
+                stage = "observation"
+                # Compose on the current executor without re-entering App's public wrapper.
+                # pylint: disable-next=protected-access
+                observation = await app._read(view="image", window=window)
+                stage = "state"
+                state = await self._status()
+                gap = None if observation.screenshot is not None else local_failure(
+                    "The move completed, but the observation contains no image; do not replay the move",
+                    "observation_incomplete",
+                )
+                feedback = DragFeedback(action, observation, state, observation_error=gap)
+        except BaseException as error:
+            if action is None:
+                action = getattr(error, "action_receipt", None)
+            state = None
+            state_error = error if stage == "state" else None
+            # Recover one bounded sample after an ordinary move/read failure.
+            # Cancellation must not add another query or delay native cleanup.
+            if isinstance(error, Exception) and stage != "state":
+                try:
+                    state = await self._status()
+                except (Exception, asyncio.CancelledError) as recovery_error:  # noqa: BLE001
+                    state_error = recovery_error
+            error.drag_feedback = DragFeedback(
+                action, observation, state,
+                observation_error=error if stage == "observation" else None,
+                gesture_error=state_error,
+            )
+            if isinstance(error, ComputerUseError) and action is not None:
+                if error.action_receipt is None:
+                    error.action_receipt = action
+                if stage != "move":
+                    # The read suffix failed, but the preceding move remains
+                    # part of this public call. Do not report it as effect-free.
+                    if error.effect == "none":
+                        error.effect = "possible"
+                    move_impact = action.get("impact")
+                    if move_impact is not None:
+                        suffix_impact = error.impact
+                        if suffix_impact is None:
+                            error.impact = move_impact
+                        else:
+                            combined = dict(suffix_impact)
+                            combined["attempts"] = (*move_impact["attempts"], *suffix_impact["attempts"])
+                            if "decisions" in move_impact:
+                                combined["decisions"] = (*move_impact["decisions"], *suffix_impact.get("decisions", ()))
+                            error.impact = freeze_result(combined)
+            self._publish_feedback(error.drag_feedback, target, window, error=error)
+            raise
+        # Presentation is outside the operation try: a host delivery failure
+        # must not replay the move or be misreported as a failed state sample.
+        self._publish_feedback(feedback, target, window)
+        return feedback
+
+    def _publish_feedback(self, feedback, target, window, *, error=None):
+        target_space = "native_screen" if self._app is None and isinstance(target, tuple) else "bound_target"
+        if self._app is not None and isinstance(target, tuple):
+            target_space = "app_window_image_pixels"
+        drag_result_completed(feedback, scope="app" if self._app is not None else "global",
+                              window=window, target_space=target_space, error=error)
+
+    @synchronous
+    async def release(self):
+        """Release once, preserving the original delivery or its uncertainty."""
+        if self._release_failure is not None:
+            error = ComputerUseError(self._release_failure)
+            vars(error).update(self._release_failure)
+            raise error
+        if not self._released:
+            windows = getattr(getattr(self._controller, "port", None), "platform", None) == "windows"
+            with self._retain_session():
+                try:
+                    self._release_result = await self._send_input("drag_end", {"gestureId": self._gesture_id})
+                except ComputerUseError as error:
+                    # Windows owns cleanup after UP entry. A second drag_end
+                    # (including on close) could hide the original outcome
+                    # behind an empty receipt. A proven zero remains eligible.
+                    attempts = (error.impact or {}).get("attempts", ())
+                    if windows and any(
+                        not a.get("preparation_only") and a.get("dispatch") in ("unknown", "dispatched", "partial")
+                        for a in attempts
+                    ):
+                        self._release_failure = vars(error).copy()
+                        self._released = True
+                        self._executor.forget_held_drag(self._controller, self._gesture_id)
+                    raise
+            self._released = True
+            self._executor.forget_held_drag(self._controller, self._gesture_id)
+        return self._release_result
+
+    def _retain_session(self):
+        if self._controller.transport is not self._transport:
+            raise local_failure("this drag gesture's original native connection was replaced", "stale_target")
+        # The hold belongs to the driver that pressed the button. The existing
+        # connection lease also checks after awaits, without reconnecting it.
+        return self._transport.retain_session(self._session_identity)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if self._release_failure is not None:
+            return
+        try:
+            self.release()
+        except BaseException as cleanup_error:
+            if exc_value is None:
+                raise
+            exc_value.add_note(f"Drag release also failed: {type(cleanup_error).__name__}: {cleanup_error}")
+
+
+def _on_bound_app(method):
+    """Forward a public App operation to the original handle before executing or displaying it."""
+
+    @wraps(method)
+    def invoke(self, *args, **kwargs):
+        # This decorator dispatches the base App API on its owning handle.
+        # pylint: disable-next=protected-access
+        bound = self._bound_app
+        if bound is not None:
+            return getattr(bound, method.__name__)(*args, **kwargs)
+        return method(self, *args, **kwargs)
+
+    return invoke
+
+
+class App:
+    _bound_app = None
+
+    def _receiver_identifier(self, declared):
+        """Identify the receiver of a wrapped handle without selecting another instance."""
+        # App owns these bindings on every wrapper, including published subclasses.
+        # pylint: disable=protected-access
+        app = self
+        while app._bound_app is not None:
+            app = app._bound_app
+        controller = app._controller
+
+        async def identify():
+            if app._window_title is not None and app._title_window_ref is None:
+                from computer_use.interaction.agent.scope import bind_window_title
+
+                await bind_window_title(controller, app)
+            state = controller.state(app)
+            if app._catalog_identifier:
+                return app._catalog_identifier
+            if state.selector == declared:
+                return declared
+            selector = (state.application or state.selector).casefold()
+            catalog = await controller.reader.directory.applications()
+            matches = set()
+            for row in catalog["applications"]:
+                identifier = row.get("identifier")
+                if not identifier:
+                    continue
+                names = (row["id"], identifier, row["displayName"], *row.get("aliases", ()))
+                if any(name.casefold() == selector for name in names):
+                    matches.add(identifier)
+            return matches.pop() if len(matches) == 1 else None
+
+        return app._executor.run(lambda: operation(identify))
+
+    @classmethod
+    def from_app(cls, app):
+        """Use this subclass's methods on the same live App, including its window and observations."""
+        if not isinstance(app, App):
+            raise TypeError("from_app requires an App handle")
+        if isinstance(app, cls):
+            return app
+        view = object.__new__(cls)
+        view._bound_app = app
+        return view
+
+    def __init__(self, controller=None, scope=None, *, _internal=False, window_title=None):
+        if not _internal:
+            raise TypeError("App requires an application binding")
+        self._controller = controller
+        self._executor = executor_for_controller(controller)
+        self._lookup_scopes = ()
+        self._menu_only = False
+        self._context = None
+        self._window_title = window_title
+        self._catalog_identifier = scope.get("_identifier")
+        self._title_window_ref = None
+        controller.register(self, scope)
+        from computer_use.session.interfaces import InstanceState
+
+        running = controller.state(self).running
+        self._instance = (
+            controller.interfaces.windows.application(running.session, running.application, running.name)
+            if running is not None
+            else InstanceState(scope["selector"])
+        )
+        self._anchor, self._image = None, None
+        self._visual = None
+        self._visual_frame = None
+        self._visual_window = None
+        handle_created(self, dict(kind="App", controller=controller, selector=scope["selector"]))
+
+    @_on_bound_app
+    @synchronous
+    def reopen(self):
+        """Request a window from this running app or restore its retained Windows window in the background."""
+        if self._window_title is not None:
+            raise local_failure("reopen requires an application scope")
+        return operation(lambda: self._controller.run(ReopenApplication(self)))
+
+    @_on_bound_app
+    @synchronous
+    def close_window(self, window):
+        """Request the selected window's normal close; return any confirmation UI."""
+        parameters.reference(window, "window reference")
+        return operation(lambda: self._controller.run(CloseWindow(self, window)))
+
+    @_on_bound_app
+    @synchronous
+    def element(self, target, *, timeout_ms=3000, window=None, fresh=False):
+        """Locate a name/path in the latest observation, or explicitly query fresh facts.
+
+        Windows can also resolve the first name or path on a running App
+        before its first read. Numbers always retain their original binding.
+        Fresh only controls name/path lookup. A bare name that AX cannot find may resolve to an
+        exact OCR label from the current visual observation on the same window;
+        that handle is pointer-only. Reads and subsequent input still use their
+        own rules.
+        """
+        _window(window)
+        # pylint: disable-next=unidiomatic-typecheck
+        if type(timeout_ms) is not int or not 0 <= timeout_ms <= 10000:
+            raise local_failure("timeout_ms must be an integer in 0-10000")
+        # pylint: disable-next=unidiomatic-typecheck
+        if type(target) is int:
+            parameters.reference(target, "element reference")
+        if fresh is not True and fresh is not False:
+            raise local_failure("fresh must be a boolean")
+        if isinstance(target, VisualRef):
+            async def resolve_visual():
+                index = self._visual
+                if index is None:
+                    raise local_failure("visual reference requires a visual observation", "stale_target")
+                if self._visual_window != window:
+                    raise local_failure(
+                        "visual reference belongs to a different window; read that window again",
+                        "stale_target",
+                    )
+                element = index.element(target.ref)
+                if element is None:
+                    raise local_failure("visual reference is not in the current observation", "stale_target")
+                return VisualElement(self._controller, self, element, window=window, _internal=True)
+
+            return resolve_visual()
+
+        async def resolve():
+            request = ResolveElement(self, target, timeout_ms, window, fresh)
+            try:
+                snapshot = await operation(lambda: self._controller.run(request))
+            except ComputerUseError as error:
+                visual = self._visual_lookup(target, window, fresh, error)
+                if visual is not None:
+                    return visual
+                raise
+            element = Element(self._controller, self, snapshot, _internal=True)
+            # pylint: disable-next=unidiomatic-typecheck
+            element._by_number = type(target) is int
+            return element
+
+        return resolve()
+
+    def _visual_lookup(self, target, window, fresh, error):
+        """Resolve a bare visible label through the current visual observation.
+
+        Accessibility remains authoritative: this runs only after the AX lookup
+        reports no match, for a bare string, on the frame and window that
+        produced the visual table. Ambiguous labels require an explicit
+        ``VisualRef`` instead of guessing.
+        """
+        if error.code != "element_not_found":
+            return None
+        if fresh or not isinstance(target, str):
+            return None
+        index = self._visual
+        if index is None or self._visual_window != window:
+            return None
+        label = " ".join(target.split())
+        # Exact first (Agent S / Tactile: OCR augments grounding names). Casefold only when
+        # it still uniquely identifies one row—never guess among near-collisions.
+        matches = [item for item in index.elements if item.label == label]
+        if not matches:
+            folded = label.casefold()
+            matches = [item for item in index.elements if item.label.casefold() == folded]
+        if not matches:
+            return None
+        if len(matches) > 1:
+            hints = ", ".join(f"v{item.ref} {item.label!r}" for item in matches[:8])
+            raise local_failure(
+                f"the name matches several visual references: {hints}; use app.element(VisualRef(n))",
+                "ambiguous_target",
+            )
+        return VisualElement(self._controller, self, matches[0], window=window, _internal=True)
+
+    @_on_bound_app
+    @displayed_read
+    @synchronous
+    async def read(self, *, view="tree", full=False, menu_path=None, allow_foreground=False, window=None,
+                   settle="default",
+                   until_text=None, timeout_ms=5000,
+                   visual="never"):
+        """Display and return the app or window observation, with optional visual references.
+
+        Foreground preparation is available on Windows.
+        ``view="tree"`` returns accessibility text only and ignores ``visual``:
+        OCR is never requested. OCR applies only to ``view="image"`` or
+        ``view="both"``: ``visual="never"`` keeps the image without OCR;
+        ``visual="auto"`` on ``both`` probes the tree first, then performs one
+        both-capture with or without OCR so MCP publishes a single image.
+        Image-only ``auto`` stays off-like (no tree was requested).
+        ``visual="always"`` forces OCR.
+        ``settle="none"`` (Windows): the capture does not first wait until 500 ms after this process's last input.
+        For a caller that compares the picture by time with frames of its own. What is read and its checks stay.
+        Attached references are numbered on a display-only image copy; the
+        retained source screenshot stays unmarked for input mapping.
+        ``until_text``: read again until the accessibility text contains it, for at most ``timeout_ms``, and
+        return the first observation that does. Only the returned observation is displayed. When the text never
+        comes, the last observation is returned and a line says so; its ``text`` stays what was read.
+        A match inside the text that was typed last does not count, unless ``until_text`` is all of that text.
+        """
+        if until_text is not None and (not isinstance(until_text, str) or not until_text.strip()):
+            raise local_failure("until_text must be nonempty text")
+        # pylint: disable-next=unidiomatic-typecheck
+        if type(timeout_ms) is not int or timeout_ms < 0:
+            raise local_failure("timeout_ms must be a nonnegative integer")
+        timeout_ms = min(timeout_ms, 10000)
+        if settle not in ("default", "none"):
+            raise local_failure('settle must be "default" or "none"')
+        options = dict(full=full, menu_path=menu_path, allow_foreground=allow_foreground, window=window)
+        with settle_scope(settle == "default"):
+            if until_text is None:
+                return await self._read(view=view, visual=visual, **options)
+            parameters.view(view, full, menu_path)
+            awaited = _Awaited(until_text, getattr(self._controller, "last_typed_text", ""))
+            with events.last_explicit_observation(publish=view == "tree"):
+                result, found = await self._read_until(awaited, timeout_ms, options)
+            if view != "tree":
+                # The picture is taken once, after the wait.
+                result = await self._read(view=view, visual=visual, **options)
+                found = found or (view == "both" and awaited.is_in(result.text))
+        if not found:
+            events.read_noticed(
+                f"The text waited for did not appear within {timeout_ms / 1000:g} s"
+                + (", only inside the text you typed, which a result can also repeat" if awaited.only_typed else "")
+                + ". This is the last read."
+            )
+        elif awaited.is_typed:
+            events.read_noticed(
+                "The text waited for is the text you typed, so this read does not tell whether a result is there."
+            )
+        return result
+
+    async def _read_until(self, awaited, timeout_ms, options):
+        """Read the tree until it has the ``awaited`` text or the time is up: the last look, and whether it has."""
+        deadline = time.monotonic() + timeout_ms / 1000
+        while True:
+            result = await self._read(**options)
+            if awaited.is_in(result.text):
+                return result, True
+            if time.monotonic() + _UNTIL_TEXT_PAUSE_SECONDS >= deadline:
+                return result, False
+            await asyncio.sleep(_UNTIL_TEXT_PAUSE_SECONDS)
+
+    async def _read(self, *, view="tree", full=False, menu_path=None, allow_foreground=False, window=None,
+                    visual="never"):
+        """Share the original read path with composed SDK operations."""
+        _window(window)
+        parameters.view(view, full, menu_path)
+        if allow_foreground is not True and allow_foreground is not False:
+            raise local_failure("allow_foreground must be a boolean")
+        if allow_foreground and sys.platform == "win32" and not global_input_allowed():
+            raise local_failure("allow_foreground=True is unavailable with background input")
+        if visual not in ("auto", "always", "never"):
+            raise local_failure("visual must be auto, always, or never")
+        if self._window_title is not None and menu_path is not None:
+            raise local_failure("menu_path can expand beyond the exact titled window")
+        supported = self._visual_text_supported()
+        # OCR is opt-in on image/both only; tree reads never promote or capture it.
+        image_view = view in ("image", "both")
+        # auto must not be slower than never when the tree is already enough.
+        capture_ocr = image_view and visual == "always" and supported
+        # A failed or successful new read invalidates references from the prior frame.
+        self._visual = None
+        self._visual_frame = None
+        self._visual_window = None
+
+        async def observe(*, ocr):
+            with visual_text_scope(ocr and supported):
+                return await operation(
+                    lambda: self._controller.run(ObserveUI(self, view, full, menu_path, allow_foreground, window))
+                )
+
+        if visual == "auto" and view == "both" and supported:
+            # Probe with tree only so the eventual both-capture is published once.
+            # Escalating after a both-without-OCR image lets MCP coalesce the second
+            # (pixel-identical) bitmap and keep the first caption without OCR text.
+            tree_probe = await operation(
+                lambda: self._controller.run(
+                    ObserveUI(self, "tree", full, menu_path, allow_foreground, window)
+                )
+            )
+            need_ocr = self._tree_needs_visual(getattr(tree_probe, "text", "") or "")
+            result = await observe(ocr=need_ocr)
+        else:
+            result = await observe(ocr=capture_ocr)
+            if not image_view or visual == "never":
+                return result
+            if visual == "auto":
+                # image+auto stays off-like (no tree was requested).
+                if not supported or not self._tree_needs_visual(getattr(result, "text", "") or ""):
+                    return result
+                self._visual = None
+                self._visual_frame = None
+                self._visual_window = None
+                result = await observe(ocr=True)
+        if not supported:
+            # No capture was added for a feature this driver cannot supply.
+            if visual == "auto" or not hasattr(result, "with_visual"):
+                return result
+            index = VisualIndex(
+                frame_id="",
+                elements=(),
+                detail="Visual references require a driver that supplies OCR capture metadata (currently Windows).",
+            )
+            self._visual = index
+            self._visual_frame = ""
+            self._visual_window = window
+            return result.with_visual(index, None)
+        # OCR rectangles use native capture pixels. Apply the presentation map
+        # when drawing them on a resized or framed screenshot.
+        screenshot = getattr(result, "source_screenshot", None) or result.screenshot
+        if screenshot is None:
+            return result
+        index = build_visual_index(screenshot, frame_id=visual_frame_id(screenshot), tree_text=result.text)
+        if index is None:
+            if visual == "auto":
+                # The tree already names every recognized line: auto adds nothing,
+                # so neither the references nor the raw OCR text reach the caller.
+                discard_visual_text(screenshot)
+                return result
+            if sys.platform == "win32":
+                ocr_hint = "Check the installed Windows OCR language pack."
+            elif sys.platform == "darwin":
+                ocr_hint = "Check that macOS Vision supports the visible text."
+            else:
+                ocr_hint = "Visual references require Windows OCR or macOS Vision capture metadata."
+            index = VisualIndex(
+                frame_id=visual_frame_id(screenshot),
+                elements=(),
+                detail=f"OCR returned no usable text. {ocr_hint}",
+            )
+        elif visual == "auto" and not self._auto_visual(result, index):
+            # Auto declined this surface as already named; keep the image but do
+            # not deliver OCR lines the caller did not ask to use.
+            discard_visual_text(screenshot)
+            return result
+        if not hasattr(result, "with_visual"):
+            return result
+        self._visual = index
+        self._visual_frame = index.frame_id
+        self._visual_window = window
+        from computer_use.session.observation import observation_presentation
+
+        presentation = observation_presentation(result)
+        coordinates = presentation.coordinates if presentation is not None else None
+        marked = render_marks(screenshot, index, coordinates=coordinates) if index.elements else None
+        return result.with_visual(index, marked)
+
+    def _visual_text_supported(self):
+        """Whether captures on this connection can attach OCR evidence.
+
+        Capabilities are negotiated on the first system call. Before that,
+        Windows OCR and macOS Vision are the current providers, so an ordinary
+        read does not add a round-trip merely to decide its view. The capture
+        layer still requires the negotiated capability before it requests OCR.
+        """
+        transport = getattr(self._controller, "transport", None)
+        if transport is None:
+            return True
+        capabilities = getattr(transport, "capabilities", frozenset())
+        if capabilities:
+            return "nativeVisualText" in capabilities
+        return sys.platform in ("win32", "darwin")
+
+    @staticmethod
+    def _auto_visual(result, index):
+        """Attach OCR rows only when the tree still looks incomplete."""
+        if not index.elements:
+            return False
+        return App._tree_needs_visual(getattr(result, "text", "") or "")
+
+    @staticmethod
+    def _tree_needs_visual(text):
+        """Whether auto should pay for OCR on top of an off-like observation.
+
+        Escalate only from an observed accessibility gap. ``Tree: not requested``
+        means the caller chose an image-only view and omitted the tree on purpose
+        (OpenAdapt/Tactile-style: OCR is a fallback when structure fails, not when
+        structure was never collected), so image+auto stays off-like—do not treat
+        zero named rows from an omitted tree as sparse AX.
+
+        A dense sidebar of short chrome names does not prove canvas/body content is
+        covered: only document text or several content-like labels skip OCR.
+        """
+        if "Tree: not requested" in text:
+            return False
+        if any(marker in text for marker in ("Tree: unavailable", "AX: unavailable")):
+            return True
+        # Chromium legacy bridge: document shell without usable control names.
+        if "Chrome Legacy Window" in text:
+            return True
+        if "Document text:" in text:
+            return False
+        # Drawable/document surfaces without extracted Document text still need OCR
+        # even when chrome already contributes many named rows.
+        if App._content_surface_without_document_text(text):
+            return True
+        content_rows = App._content_named_rows(text)
+        named_rows = App._named_text_rows(text)
+        # Body-like labels can stand in for coverage; short nav names cannot.
+        if content_rows >= 3:
+            return False
+        # A dense sidebar of chrome names must not suppress OCR for unnamed canvas text.
+        if named_rows >= 8 and content_rows == 0:
+            return True
+        return named_rows < 8
+
+    _CONTENT_SURFACE_ROLE = re.compile(
+        r"^\s*\d+\s+(?:image|canvas|document|aximage)\b",
+        re.IGNORECASE | re.MULTILINE,
+    )
+
+    @staticmethod
+    def _content_surface_without_document_text(text):
+        return App._CONTENT_SURFACE_ROLE.search(text) is not None and "Document text:" not in text
+
+    @staticmethod
+    def _content_named_rows(text):
+        """Named rows that look like body content rather than short chrome/nav."""
+        count = 0
+        for match in re.finditer(
+            r"^\s*\d+\s+(\S+)(?:\s+\([^)]*\))?\s+(\S.*)$", text, re.MULTILINE
+        ):
+            role, label = match.group(1), match.group(2).strip().strip('"')
+            if not label or label.startswith("Value:"):
+                continue
+            # Window/app titles are chrome, not proof that canvas text is named.
+            if role.casefold() in {"window", "application", "axwindow", "axapplication"}:
+                continue
+            if " " in label or len(label) >= 8:
+                count += 1
+        return count
+
+    @staticmethod
+    def _named_text_rows(text):
+        """Count named tree rows without depending on a localized role label.
+
+        Matches ``<index> <role> [(attrs)] <label>`` so Chinese ``文本``, English
+        ``text`` / ``Text``, and other localized roles are counted the same way.
+        """
+        count = 0
+        for match in re.finditer(r"^\s*\d+\s+\S+(?:\s+\([^)]*\))?\s+(\S.*)$", text, re.MULTILINE):
+            label = match.group(1).strip()
+            if label and label != '""' and not label.startswith("Value:"):
+                count += 1
+        return count
+
+    @_on_bound_app
+    @synchronous
+    def click(self, options=None, *, at, window=None, force_pointer=False):
+        """Click an image location or retained element; force_pointer requires an image location."""
+        _window(window)
+        if force_pointer is not True and force_pointer is not False:
+            raise local_failure("force_pointer must be a boolean")
+        click = parameters.click(options)
+        if force_pointer:
+            click["pointerOnly"] = True
+        if isinstance(at, Target):
+            check_previewed_click(at)
+            return self._point_action(at, "click", click, window=window)
+        at = parameters.point(at)
+        return operation(lambda: self._controller.run(UIPointer(self, "click", (at,), click, window)))
+
+    @_on_bound_app
+    @synchronous
+    def scroll(self, direction, *, at, pages=1, window=None):
+        _window(window)
+        parameters.scroll(direction, pages)
+        if isinstance(at, Target):
+            return self._point_action(at, "scroll", {"direction": direction, "pages": pages}, window=window)
+        at = parameters.point(at)
+        request = UIPointer(self, "scroll", (at,), {"direction": direction, "pages": pages}, window)
+        return operation(lambda: self._controller.run(request))
+
+    @_on_bound_app
+    @synchronous
+    def drag(self, start, end, *, window=None):
+        _window(window)
+        if isinstance(start, Element):
+            start = as_target(self._controller, start)
+        if isinstance(end, Element):
+            end = as_target(self._controller, end)
+        if isinstance(start, Target) or isinstance(end, Target):
+            return self._point_action(start, "drag", {}, window=window, end=end)
+        start, end = parameters.point(start), parameters.point(end)
+        if start == end:
+            raise local_failure("drag start and end must differ")
+        return operation(lambda: self._controller.run(UIPointer(self, "drag", (start, end), {}, window)))
+
+    @_on_bound_app
+    @synchronous
+    def type_text(self, text, *, window=None):
+        _remember_typed(self._controller, dict(text=text))
+        _window(window)
+        text = _text(text, controller=self._controller)
+        return operation(lambda: self._controller.run(UIKeyboard(self, "type_text", dict(text=text), window)))
+
+    @_on_bound_app
+    @synchronous
+    def paste(self, text, *, window=None):
+        _remember_typed(self._controller, dict(text=text))
+        _window(window)
+        _text(text, paste=True)
+        return operation(lambda: self._controller.run(UIKeyboard(self, "paste", dict(text=text), window)))
+
+    @_on_bound_app
+    @synchronous
+    def press_key(self, key, *, window=None, observe="default"):
+        _window(window)
+        if observe not in ("default", "none"):
+            raise local_failure('observe must be "default" or "none"')
+        key = _key(key, self._controller)
+        action = operation(lambda: self._controller.run(UIKeyboard(self, "press_key", dict(key=key), window)))
+        return action if observe == "default" else _with_postwrite_view(observe, action)
+
+    @_on_bound_app
+    @on_session
+    def gesture(self, start=None):
+        """Plan touches using retained elements or pixels of the delivered app image."""
+        return touch_gesture(self._controller, self, start)
+
+    @_on_bound_app
+    @synchronous
+    async def begin_drag(self, start, *, window=None, timeout=30):
+        """Begin a directed pair in one window. No fallback to global mouse input.
+
+        Directed events do not set system-wide pressed-button state;
+        controls that require that state may not accept this input transport.
+        """
+        return await self._begin_app_drag(start, window=window, timeout=timeout)
+
+    async def _begin_app_drag(self, start, *, window=None, timeout=30):
+        from computer_use.interaction.app_drag import require_app_drag
+
+        from .app_drag import AppDragScope
+
+        _window(window)
+        if (type(timeout) not in (int, float) or not math.isfinite(timeout) or not 1 <= timeout <= 60):
+            raise local_failure("drag timeout must be a finite number from 1 to 60 seconds")
+        port = self._controller.port
+        with port.calls.claim(30000) as remaining:
+            await port.connect(remaining())
+        require_app_drag(port)
+        transport = self._controller.transport
+        with transport.retain_session(transport.session_identity):
+            scope, point = await AppDragScope.create(self._controller, self, start, window)
+            gesture_id = str(uuid4())
+            await scope.send_input("drag_begin", {"gestureId": gesture_id, "timeoutMs": int(timeout * 1000)}, (point,))
+            self._executor.register_held_drag(self._controller, gesture_id, send_input=scope.send_input)
+            return DragGesture(self._controller, gesture_id, scope.input_point, scope.send_input,
+                               app=self, window=scope.window, _internal=True)
+
+    @_on_bound_app
+    @synchronous
+    def point(self, at, *, window=None):
+        """Retain a point in this App's or the selected window's delivered image."""
+        from computer_use.interaction.agent.scope import request_scope
+
+        _window(window)
+        at = parameters.point(at)
+
+        async def retain():
+            owner = await request_scope(self._controller, self, window)
+            return image_target(self._controller, owner, at)
+
+        return operation(retain)
+
+    def _point_action(self, target, intent, args, *, window=None, end=None):
+        from computer_use.interaction.agent.scope import request_scope
+
+        async def execute():
+            ref = window
+            if ref is None and getattr(self, "_window_title", None) is None:
+                ref = retained_window_ref(target, end, intent, self._controller, self)
+            owner = await request_scope(self._controller, self, ref)
+            first, last = target, end
+            if intent == "drag":
+                # Raw pixels belong to this scope's latest delivered image. Keep
+                # retained endpoints on their own images for the same-capture check.
+                def drag_point(value):
+                    if isinstance(value, Target):
+                        return value
+                    return image_target(self._controller, owner, parameters.point(value))
+
+                first, last = drag_point(first), drag_point(last)
+            request = target_request(self._controller, first, intent, args, owner=owner, end=last)
+            return await self._controller.run(request)
+
+        return operation(execute)
+
+
+class Element:
+    _by_number = False  # resolved from a number the caller read (element_baseline)
+
+    def __init__(self, controller=None, owner=None, snapshot=None, *, _internal=False):
+        if not _internal:
+            raise TypeError("Element requires an App element binding")
+        self._controller, self._owner, self._snapshot = controller, owner, snapshot
+        self._executor = executor_for_controller(controller)
+        handle_created(self, dict(kind="Element", controller=controller, owner=owner, snapshot=snapshot, query=None))
+
+    def _act(self, intent, args=None):
+        _remember_typed(self._controller, args)
+        return operation(lambda: self._controller.run(
+            ActOnElement(self._owner, self._snapshot, intent, args or {}, by_number=self._by_number)
+        ))
+
+    @property
+    @on_session
+    def target(self):
+        return Element._retain_target(self)
+
+    def _retain_target(self):
+        return Target(
+            self._controller,
+            self._owner,
+            self._snapshot["binding"],
+            _snapshot=dict(self._snapshot),
+            _internal=True,
+        )
+
+    @displayed_read
+    @synchronous
+    def read(self, *, cursor=None):
+        """Display and return this control's subtree or its next page."""
+        parameters.cursor(cursor)
+        return operation(lambda: self._controller.run(ObserveElement(self._owner, self._snapshot, cursor)))
+
+    @displayed_read
+    @synchronous
+    def read_text(self, *, cursor=None, length=4096):
+        """Print and return a page of captured text and its continuation cursor."""
+        parameters.cursor(cursor)
+        # pylint: disable-next=unidiomatic-typecheck
+        if type(length) is not int or not 1 <= length <= 16384:
+            raise local_failure("length must be an integer in 1-16384 code points")
+        return operation(lambda: self._controller.run(ObserveText(self._owner, self._snapshot, cursor, length)))
+
+    @synchronous
+    def click(self, options=None, *, settle="default"):
+        """Click this element.
+
+        ``settle="reported"`` (Windows): the picture after this click is taken once the window has reported a change
+        and is quiet, not always 500 ms after the click. It can show a state on the way to the result, so it is for a
+        caller that does not judge that picture.
+        """
+        if settle not in ("default", "reported"):
+            raise local_failure('settle must be "default" or "reported"')
+        action = self._act("click", parameters.click(options))
+        return action if settle == "default" else _with_reported_settle(action)
+
+    @synchronous
+    def scroll(self, direction, *, pages=1):
+        parameters.scroll(direction, pages)
+        return self._act("scroll", dict(direction=direction, pages=pages))
+
+    @synchronous
+    def type_text(self, text, *, replace=False):
+        text = _text(text, controller=self._controller)
+        # pylint: disable-next=unidiomatic-typecheck
+        if type(replace) is not bool:
+            raise local_failure("replace must be a bool")
+        return self._act("replace" if replace else "insert", dict(text=text))
+
+    @synchronous
+    def paste(self, text):
+        _text(text, paste=True)
+        return self._act("paste", dict(text=text))
+
+    @synchronous
+    def press_key(self, key):
+        return self._act("key", {"key": _key(key, self._controller)})
+
+    @synchronous
+    def focus(self):
+        return self._act("focus")
+
+    @synchronous
+    def open_menu(self):
+        return self._act("openMenu")
+
+    @synchronous
+    def perform_action(self, action):
+        try:
+            nonempty(action, "action")
+        except Exception as error:
+            raise local_failure(str(error)) from error
+        return self._act("action", dict(action=action))
+
+
+def executor_for_controller(controller):
+    executor = getattr(controller, "_executor", None)
+    if executor is None:
+        executor = session_executor()
+        # Handle construction shares the controller's existing session executor.
+        # pylint: disable-next=protected-access
+        controller._executor = executor
+        executor.register(controller)
+    return executor
+
+
+def computer_for_controller(controller):
+    computer = object.__new__(Computer)
+    computer._controller, computer._apps = controller, weakref.WeakValueDictionary()
+    # This factory initializes the same private handle state as Computer.__init__.
+    # pylint: disable-next=protected-access
+    computer._executor, computer._app_provider = executor_for_controller(controller), None
+    return computer

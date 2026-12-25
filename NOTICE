@@ -1,0 +1,30 @@
+Dastyor
+Copyright 2026 Delgo
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Dastyor is a changed copy of two open source programs. It is not made, checked or supported by their authors, and
+their names are used here only to say where the code comes from.
+
+1. openSkydive 0.3.2, by ThinkFlowLab and its contributors
+   https://github.com/ThinkFlowLab/openSkydive (Apache License 2.0)
+   In this repository: src-tauri/, src/, tests/, bridge/, protocol/, scripts/, index.html and the build configuration.
+
+2. openJiuwen computer-use, Copyright (c) Huawei Technologies Co., Ltd. 2026
+   https://github.com/openJiuwen-ai/computer-use, commit a42ba925ad758566959737faf4af3d5f4f3e957c (Apache License 2.0),
+   with the 16 patches that openSkydive 0.3.2 applies to it (scripts/computer-use-patches in openSkydive).
+   In this repository: engine/. Its own notice is engine/OPEN_SOURCE_SOFTWARE_NOTICE.md.
+
+What was changed (December 2026)
+
+- Every file that named the program was changed: the names, the identifiers, the icon and the texts are Dastyor's own.
+- Taken out: the built-in agents and every connection to an AI service, the keys and model settings, cloud voice, the
+  local model, spoken commands, the automatic update, app notes, the Windows and Linux versions. Dastyor carries out
+  only the steps that another agent (Claude) sends it on this Mac.
+- The engine keeps no journal of what was on the screen, unless a developer asks for one (COMPUTER_USE_LOG_DIR). It
+  gets a shorter list of environment variables, and it unpacks its helper into Dastyor's own folder.
+- The engine is part of this repository; it is not downloaded while building.
+- The runtime's Python packages are pinned by hash (scripts/runtime-requirements.txt).
+- Added: texts in Uzbek; the words that make a step risky in Uzbek and Russian; new packaging scripts.
+
+The licences of the libraries inside the built app are in THIRD_PARTY_LICENSES.txt, which scripts/build-app.sh writes.

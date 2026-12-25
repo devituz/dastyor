@@ -1,0 +1,5 @@
+# What the app's own Python carries besides Dastyor's engine: nothing here talks to the internet for Dastyor.
+# After a change: scripts/lock-runtime.sh writes runtime-requirements.txt, with the hash of every file.
+mcp>=1.30,<2
+pillow>=13,<14
+regex>=2024.11.6
